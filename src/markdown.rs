@@ -543,6 +543,8 @@ impl<'a> Renderer<'a> {
     }
 
     fn emit_table(&mut self) {
+        const MIN_COLUMN_WIDTH: usize = 3;
+
         let border_fg = self.theme.table_border;
         let header_fg = self.theme.table_header;
 
@@ -555,7 +557,7 @@ impl<'a> Renderer<'a> {
             return;
         }
 
-        let mut col_widths = vec![0usize; num_cols];
+        let mut col_widths = vec![MIN_COLUMN_WIDTH; num_cols];
         for row in &all_rows {
             for (i, cell) in row.iter().enumerate() {
                 if i < num_cols {
@@ -573,6 +575,7 @@ impl<'a> Renderer<'a> {
         let available = self.width.saturating_sub(overhead);
 
         if available > 0 && total_natural > available {
+            let available = available.max(MIN_COLUMN_WIDTH * num_cols);
             let fair_share = available / num_cols;
             let mut fixed_width = 0usize;
             let flex_natural: usize = col_widths.iter().filter(|&&w| w > fair_share).sum();
@@ -593,16 +596,14 @@ impl<'a> Renderer<'a> {
                     if flex_remaining == 0 {
                         *w = remaining;
                     } else if let Some(share) = (*w * flex_available).checked_div(flex_natural) {
-                        let share = share.max(3);
+                        // Reserve enough room for the remaining columns' minimum widths.
+                        let max_width = remaining - MIN_COLUMN_WIDTH * flex_remaining;
+                        let share = share.clamp(MIN_COLUMN_WIDTH, max_width);
                         *w = share;
-                        remaining = remaining.saturating_sub(share);
+                        remaining -= share;
                     }
                 }
             }
-        }
-
-        for w in &mut col_widths {
-            *w = (*w).max(3);
         }
 
         let border_style = Style {
@@ -637,7 +638,7 @@ impl<'a> Renderer<'a> {
                 .iter()
                 .enumerate()
                 .map(|(col_idx, cell)| {
-                    let cw = col_widths.get(col_idx).copied().unwrap_or(3);
+                    let cw = col_widths.get(col_idx).copied().unwrap_or(MIN_COLUMN_WIDTH);
                     wrap_cell(cell, cw)
                 })
                 .collect();
@@ -1667,6 +1668,43 @@ mod tests {
             })
             .collect();
         assert_eq!(levels, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    fn assert_table_fits(input: &str, width: usize) {
+        let (lines, _) = render(input, width, &Theme::dark(), false);
+        assert!(line_text(&lines[0]).ends_with('╮'));
+        for line in lines.iter().filter(|line| !line.spans.is_empty()) {
+            assert_eq!(line.display_width(), width, "{}", line_text(line));
+        }
+    }
+
+    #[test]
+    fn table_wrap_accounts_for_short_column_minimum() {
+        let input = "| ID | Description |\n| --- | --- |\n| 12 | Something long enough to wrap onto another line |";
+        assert_table_fits(input, 31);
+    }
+
+    #[test]
+    fn table_wrap_accounts_for_minimum_at_natural_width_boundary() {
+        let input = "| A | LongName |\n| --- | --- |\n| b | value |";
+        assert_table_fits(input, 18);
+    }
+
+    #[test]
+    fn table_wrap_reserves_minimum_for_later_flexible_columns() {
+        let input = format!(
+            "| Main | Secondary | Tertiary |\n| --- | --- | --- |\n| {} | second | third |",
+            "x".repeat(200)
+        );
+        assert_table_fits(&input, 32);
+    }
+
+    #[test]
+    fn table_that_fits_retains_natural_widths() {
+        let input = "| ID | Name |\n| --- | --- |\n| 12 | Ada |";
+        let (lines, _) = render_test(input);
+        assert_eq!(line_text(&lines[0]), "  ╭─────┬──────╮");
+        assert_eq!(line_text(&lines[1]), "  │ ID  │ Name │");
     }
 
     // ── Code blocks ─────────────────────────────────────────────────────────
