@@ -95,7 +95,8 @@ fn is_inline(tag: &Tag) -> bool {
     )
 }
 
-fn is_literal(tag: &Tag) -> bool {
+/// Elements whose text is not prose: code, metadata and bare URLs.
+pub fn is_literal(tag: &Tag) -> bool {
     matches!(
         tag,
         Tag::CodeBlock(_)

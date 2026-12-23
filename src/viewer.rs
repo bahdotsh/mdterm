@@ -20,6 +20,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::file_picker::{FilePickerState, listed_path, openable_path, sanitize_for_terminal};
 use crate::keymap::{Action, Context, KeyMap};
+use crate::label::LabelSet;
 use crate::markdown::{RenderOptions, SyntectRes};
 use crate::screen::{Area, Screen};
 use crate::style::{
@@ -39,6 +40,7 @@ pub struct ViewerOptions {
     pub alternate_theme: Theme,
     pub slide_mode: bool,
     pub line_numbers: bool,
+    pub labels: LabelSet,
     pub width_override: Option<usize>,
     /// Center the frame when the terminal is wider than the display width.
     pub center: bool,
@@ -505,6 +507,7 @@ struct ViewerState {
     // Options
     slide_mode: bool,
     line_numbers: bool,
+    labels: LabelSet,
     width_override: Option<usize>,
     center: bool,
     keys: KeyMap,
@@ -669,6 +672,7 @@ impl ViewerState {
             syntect_res: SyntectRes::load(),
             slide_mode: opts.slide_mode,
             line_numbers: opts.line_numbers,
+            labels: opts.labels,
             width_override: opts.width_override,
             center: opts.center,
             keys: opts.keys,
@@ -743,6 +747,7 @@ impl ViewerState {
         RenderOptions {
             line_numbers: self.line_numbers,
             overflow: Overflow::Scroll,
+            labels: self.labels.clone(),
         }
     }
 
@@ -5508,6 +5513,7 @@ mod tests {
             alternate_theme: crate::theme::Theme::light(),
             slide_mode: false,
             line_numbers: false,
+            labels: LabelSet::default(),
             width_override: None,
             center: false,
             keys: KeyMap::default(),
@@ -5818,6 +5824,7 @@ mod tests {
         RenderOptions {
             line_numbers,
             overflow: Overflow::Scroll,
+            ..Default::default()
         }
     }
 
@@ -6959,6 +6966,7 @@ mod tests {
                 alternate_theme: crate::theme::Theme::light(),
                 slide_mode: false,
                 line_numbers: false,
+                labels: LabelSet::default(),
                 width_override: None,
                 center: false,
                 keys: KeyMap::default(),

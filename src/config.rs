@@ -20,6 +20,8 @@ pub struct Config {
     /// the rest of the file.
     #[serde(default)]
     pub keybindings: toml::Table,
+    /// `false`, or a table of words. Checked by `LabelSet::from_config()`.
+    pub labels: Option<toml::Value>,
 }
 
 fn default_theme() -> String {
@@ -36,6 +38,7 @@ impl Default for Config {
             theme_dark: None,
             theme_light: None,
             keybindings: toml::Table::new(),
+            labels: None,
         }
     }
 }

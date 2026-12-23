@@ -37,6 +37,13 @@ pub struct Theme {
     // ==Highlighted== text
     pub highlight_bg: Color,
 
+    // Labels such as `TODO:`, by kind
+    pub label_fg: Color,
+    pub label_todo_bg: Color,
+    pub label_fixme_bg: Color,
+    pub label_note_bg: Color,
+    pub label_muted_bg: Color,
+
     // Blockquote
     pub blockquote_bar: Color,
 
@@ -150,6 +157,11 @@ color_fields!(
     inline_code_bg,
     inline_code_tick,
     highlight_bg,
+    label_fg,
+    label_todo_bg,
+    label_fixme_bg,
+    label_note_bg,
+    label_muted_bg,
     blockquote_bar,
     link,
     link_url,
@@ -187,7 +199,7 @@ color_fields!(
 );
 
 /// Parse a 6-digit hex color with an optional leading `#`.
-fn parse_hex_color(value: &str) -> Option<Color> {
+pub(crate) fn parse_hex_color(value: &str) -> Option<Color> {
     let hex = value.strip_prefix('#').unwrap_or(value);
     if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -315,6 +327,32 @@ impl Theme {
                 r: 45,
                 g: 85,
                 b: 60,
+            },
+
+            label_fg: Color::Rgb {
+                r: 30,
+                g: 30,
+                b: 46,
+            },
+            label_todo_bg: Color::Rgb {
+                r: 249,
+                g: 226,
+                b: 175,
+            },
+            label_fixme_bg: Color::Rgb {
+                r: 243,
+                g: 139,
+                b: 168,
+            },
+            label_note_bg: Color::Rgb {
+                r: 137,
+                g: 180,
+                b: 250,
+            },
+            label_muted_bg: Color::Rgb {
+                r: 147,
+                g: 153,
+                b: 178,
             },
 
             blockquote_bar: Color::Rgb {
@@ -616,6 +654,32 @@ impl Theme {
                 r: 200,
                 g: 235,
                 b: 195,
+            },
+
+            label_fg: Color::Rgb {
+                r: 239,
+                g: 241,
+                b: 245,
+            },
+            label_todo_bg: Color::Rgb {
+                r: 223,
+                g: 142,
+                b: 29,
+            },
+            label_fixme_bg: Color::Rgb {
+                r: 210,
+                g: 15,
+                b: 57,
+            },
+            label_note_bg: Color::Rgb {
+                r: 30,
+                g: 102,
+                b: 245,
+            },
+            label_muted_bg: Color::Rgb {
+                r: 124,
+                g: 127,
+                b: 147,
             },
 
             blockquote_bar: Color::Rgb {

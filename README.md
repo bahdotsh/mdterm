@@ -15,6 +15,7 @@ A terminal-based Markdown viewer written in Rust. Renders Markdown files with sy
 - **Interactive TUI** — Scroll, navigate with keyboard and mouse
 - **Syntax highlighting** — Code blocks highlighted via syntect (base16-ocean.dark / InspiredGitHub themes)
 - **Rich formatting** — Headings, bold, italic, strikethrough, `==highlight==`, lists, definition lists (`: definition` below a term), blockquotes, tables, interactive checkboxes
+- **Labels** — `TODO:`, `FIXME:`, `LATER:` and `WONTFIX:` stand out with a background color; add your own words in the config file
 - **Inline images** — Renders images in the terminal via Kitty, iTerm2, or Unicode half-block fallback
 - **Clickable links** — OSC 8 hyperlinks in supporting terminals
 - **In-document search** — `/` to search with regex support, `n`/`N` to jump between matches
@@ -200,6 +201,26 @@ prev_match = "K"
 
 Unknown actions, invalid keys and keys assigned twice are reported on stderr and ignored.
 
+### Labels
+
+A label is a word followed by a colon, such as `TODO:`. It is shown on a background color, so that notes to yourself stand out. The built-in words are `TODO`, `FIXME`, `LATER` and `WONTFIX`. The `[labels]` table changes them:
+
+```toml
+[labels]
+HACK = "fixme"      # a new word, with the color of a kind
+BUG = "#ff5555"     # a new word, with a color of its own
+TODO = "note"       # another kind for a built-in word
+LATER = false       # no longer a label
+```
+
+- The kinds are `todo`, `fixme`, `note` and `muted`. Their colors come from the theme, as `label_todo_bg`, `label_fixme_bg`, `label_note_bg` and `label_muted_bg`, with `label_fg` for the text. A color of your own needs the leading `#` and is the same in every theme.
+- A word must be written exactly as in the table, upper case included, with the colon right after it: `todo:`, `TODO` and `TODO :` are not labels. Neither is a word that is the end of a longer one, like `MYTODO:`.
+- A word can have letters, digits, `-` and `_`.
+- Code, URLs and the alternative text of images have no labels.
+- `labels = false` in place of the table, or `--no-labels`, turns labels off.
+
+Invalid entries are reported on stderr and ignored.
+
 ### Custom Themes
 
 `theme_dark` and `theme_light` name a file in the `themes` folder of the config directory, without the `.toml` extension. For example, `theme_dark = "dracula"` loads `themes/dracula.toml`. Ready-made themes are in this repository's [`themes`](themes) folder; copy the ones you want into place.
@@ -233,6 +254,7 @@ Options:
   -l, --line-numbers       Show line numbers in code blocks
       --export <FORMAT>    Export format (html)
       --no-color           Disable colors
+      --no-labels          Don't highlight labels such as TODO:
   -h, --help               Print help
   -V, --version            Print version
 
