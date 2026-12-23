@@ -39,8 +39,12 @@ struct Cli {
     theme: Option<String>,
 
     /// Maximum display width (0 = terminal width)
-    #[arg(long, short = 'w', default_value = "0")]
+    #[arg(long, short = 'w', visible_alias = "max-width", default_value = "0")]
     width: usize,
+
+    /// Center the view when the terminal is wider than the display width
+    #[arg(long, short = 'c')]
+    center: bool,
 
     /// Slide mode (horizontal rules become slide separators)
     #[arg(long, short = 's')]
@@ -161,6 +165,7 @@ fn main() {
             slide_mode: cli.slides,
             line_numbers,
             width_override: if width > 0 { Some(width) } else { None },
+            center: cli.center || config.center,
             keys,
             picker_root,
         };

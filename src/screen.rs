@@ -22,6 +22,17 @@ const TAB_STOP: usize = 8;
 /// Stands for a part of an image in the Kitty protocol, see `image.rs`.
 const KITTY_PLACEHOLDER: char = '\u{10EEEE}';
 
+/// Where a frame goes on the terminal.
+#[derive(Clone, Copy)]
+pub struct Area {
+    /// Blank columns to the left of the frame.
+    pub left: u16,
+    pub cols: u16,
+    pub rows: u16,
+    /// Columns of the terminal. Those past the frame are kept blank.
+    pub term_cols: u16,
+}
+
 /// What the terminal currently shows, as far as we know.
 #[derive(Default)]
 pub struct Screen {
@@ -36,21 +47,26 @@ impl Screen {
     }
 
     /// Brings the terminal from the previous frame to `frame`, a complete
-    /// drawing of a `cols` x `rows` screen. `prelude` is sent as is before it,
-    /// for sequences that don't affect cells. The terminal has `term_cols` columns,
-    /// of which those past `cols` are kept blank.
+    /// drawing of an `area.cols` x `area.rows` screen that starts at column 0.
+    /// `prelude` is sent as is before it, for sequences that don't affect cells.
+    /// Call `invalidate` when `area` moves.
     pub fn present(
         &mut self,
         out: &mut impl Write,
         prelude: &[u8],
         frame: &[u8],
-        cols: u16,
-        rows: u16,
-        term_cols: u16,
+        area: Area,
     ) -> io::Result<()> {
+        let Area {
+            left,
+            cols,
+            rows,
+            term_cols,
+        } = area;
+        let right = left + cols;
         let next = Grid::parse(frame, cols as usize, rows as usize);
         // Frames sent as is aren't cut at `cols`, and what is there is unknown at first.
-        let clear_margin = term_cols > cols && (next.is_none() || self.shown.is_none());
+        let clear_margins = next.is_none() || self.shown.is_none();
         let mut body = match &next {
             Some(next) => {
                 let prev = self
@@ -62,10 +78,19 @@ impl Screen {
             // Image escapes can't be expressed as cells: send the frame as is.
             None => frame.to_vec(),
         };
-        if clear_margin {
+        if left > 0 {
+            body = shift_right(&body, left);
+        }
+        if clear_margins && term_cols > cols {
             queue!(body, SetAttribute(Attribute::Reset))?;
             for row in 0..rows {
-                queue!(body, MoveTo(cols, row), Clear(ClearType::UntilNewLine))?;
+                if left > 0 {
+                    // Erases from the start of the line up to the cursor.
+                    queue!(body, MoveTo(left - 1, row), Print("\x1b[1K"))?;
+                }
+                if term_cols > right {
+                    queue!(body, MoveTo(right, row), Clear(ClearType::UntilNewLine))?;
+                }
             }
         }
         // Unknown until the write has succeeded.
@@ -83,6 +108,38 @@ impl Screen {
         self.shown = next;
         Ok(())
     }
+}
+
+/// Moves a frame `left` columns to the right. Every row and image is positioned
+/// with `ESC [ row ; col H`, so only those sequences have to change.
+fn shift_right(frame: &[u8], left: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(frame.len() + frame.len() / 16);
+    let mut rest = frame;
+    while let Some(esc) = rest.iter().position(|&b| b == b'\x1b') {
+        let (before, seq) = rest.split_at(esc);
+        out.extend_from_slice(before);
+        if let Some((row, col, len)) = parse_move(seq) {
+            let col = col.saturating_add(left as usize);
+            out.extend_from_slice(format!("\x1b[{row};{col}H").as_bytes());
+            rest = &seq[len..];
+        } else {
+            out.push(b'\x1b');
+            rest = &seq[1..];
+        }
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+/// Row, column and length of the `ESC [ row ; col H` that `seq` starts with.
+fn parse_move(seq: &[u8]) -> Option<(usize, usize, usize)> {
+    let csi = seq.strip_prefix(b"\x1b[")?;
+    let end = csi.iter().position(|b| !matches!(b, b'0'..=b'9' | b';'))?;
+    if csi[end] != b'H' {
+        return None;
+    }
+    let (row, col) = std::str::from_utf8(&csi[..end]).ok()?.split_once(';')?;
+    Some((row.parse().ok()?, col.parse().ok()?, end + 3))
 }
 
 // ── Cells ───────────────────────────────────────────────────────────────────
@@ -436,10 +493,19 @@ mod tests {
             .collect()
     }
 
+    fn area(left: u16, cols: u16, term_cols: u16) -> Area {
+        Area {
+            left,
+            cols,
+            rows: 2,
+            term_cols,
+        }
+    }
+
     fn present(screen: &mut Screen, frame: &str) -> String {
         let mut out = Vec::new();
         screen
-            .present(&mut out, b"", frame.as_bytes(), 10, 2, 10)
+            .present(&mut out, b"", frame.as_bytes(), area(0, 10, 10))
             .unwrap();
         String::from_utf8(out).unwrap()
     }
@@ -484,7 +550,7 @@ mod tests {
         present(&mut screen, "\x1b[1;1Hhello");
         let mut out = Vec::new();
         screen
-            .present(&mut out, b"", b"\x1b[1;1Hhello", 12, 2, 12)
+            .present(&mut out, b"", b"\x1b[1;1Hhello", area(0, 12, 12))
             .unwrap();
         assert!(String::from_utf8(out).unwrap().contains("hello"));
 
@@ -516,7 +582,7 @@ mod tests {
         let mut present = |frame: &str| {
             let mut out = Vec::new();
             screen
-                .present(&mut out, b"", frame.as_bytes(), 10, 2, 20)
+                .present(&mut out, b"", frame.as_bytes(), area(0, 10, 20))
                 .unwrap();
             String::from_utf8(out).unwrap()
         };
@@ -532,6 +598,33 @@ mod tests {
                 .1
                 .contains(cleared)
         );
+    }
+
+    #[test]
+    fn frame_is_drawn_at_its_left_column() {
+        let mut screen = Screen::default();
+        let mut present = |frame: &str| {
+            let mut out = Vec::new();
+            screen
+                .present(&mut out, b"", frame.as_bytes(), area(5, 10, 21))
+                .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let cleared = "\x1b[1;5H\x1b[1K\x1b[1;16H\x1b[K\x1b[2;5H\x1b[1K\x1b[2;16H\x1b[K";
+        let out = present("\x1b[1;1Hhello\x1b[2;3Hyou");
+        assert!(out.contains("\x1b[1;6Hhello"), "{out:?}");
+        assert!(out.contains(cleared), "{out:?}");
+
+        // The diff is still against the same cells.
+        let out = present("\x1b[1;1Hhelpo\x1b[2;3Hyou");
+        assert!(out.contains("\x1b[1;9Hp"), "{out:?}");
+        assert!(!out.contains("hel") && !out.contains("\x1b[1K"), "{out:?}");
+
+        // Images are positioned with the text, and otherwise sent unchanged.
+        let out = present("\x1b[1;1H\x1b[1mhi\x1b[2;3H\x1b]1337;File=inline=1:AA\x07");
+        let image = "\x1b[1;6H\x1b[1mhi\x1b[2;8H\x1b]1337;File=inline=1:AA\x07";
+        assert!(out.contains(image), "{out:?}");
+        assert!(out.contains(cleared), "{out:?}");
     }
 
     #[test]
