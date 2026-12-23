@@ -26,15 +26,20 @@ pub enum ImageProtocol {
     HalfBlock,
 }
 
-/// Strip an option name from a `tmux show-options -A` output line, along with
-/// the `-A` inheritance marker: an asterisk attached to the name, not the
-/// value, e.g. `"allow-passthrough* off"`.
-fn strip_tmux_option_name<'a>(raw: &'a str, name: &str) -> &'a str {
-    raw.trim()
-        .strip_prefix(name)
-        .unwrap_or("")
-        .trim_start_matches('*')
-        .trim()
+/// Build the `tmux show-options` arguments that print the effective
+/// `allow-passthrough` value for `pane` (the contents of `$TMUX_PANE`).
+///
+/// `-p -A` reads pane scope, inheriting from window/global when unset, and
+/// `-v` prints the bare value without the option name.  The explicit `-t`
+/// matters: without it tmux resolves the session's *active* pane, which is not
+/// necessarily the one mdterm runs in (e.g. `tmux split-window -d mdterm …`).
+fn tmux_passthrough_args(pane: Option<&str>) -> Vec<&str> {
+    let mut args = vec!["show-options", "-p", "-A", "-v"];
+    if let Some(pane) = pane.filter(|p| !p.is_empty()) {
+        args.extend(["-t", pane]);
+    }
+    args.push("allow-passthrough");
+    args
 }
 
 /// Query whether the *current pane's effective* `allow-passthrough` value is
@@ -46,16 +51,17 @@ fn strip_tmux_option_name<'a>(raw: &'a str, name: &str) -> &'a str {
 /// tmux to the outer terminal.  Without `allow-passthrough on` (or `all`)
 /// active for this pane, tmux silently drops every DCS sequence.
 ///
-/// Queries with `-p -A` (pane scope, inheriting from session/global if
-/// unset) rather than `-g` (global only), so a pane-level override such as
-/// `tmux set -p allow-passthrough on` — which lets a single invocation opt
-/// in without touching the global tmux.conf default — is actually detected.
+/// Queries this pane's scope rather than `-g` (global only), so a pane-level
+/// override such as `tmux set -p allow-passthrough on` — which lets a single
+/// invocation opt in without touching the global tmux.conf default — is
+/// actually detected.
 ///
 /// This is intentionally a blocking subprocess call: it runs once at startup
 /// during protocol detection and typically completes in under 5 ms.
 fn tmux_allows_passthrough() -> bool {
+    let pane = std::env::var("TMUX_PANE").ok();
     std::process::Command::new("tmux")
-        .args(["show-options", "-p", "-A", "allow-passthrough"])
+        .args(tmux_passthrough_args(pane.as_deref()))
         .output()
         .ok()
         .and_then(|out| {
@@ -65,10 +71,7 @@ fn tmux_allows_passthrough() -> bool {
                 None
             }
         })
-        .is_some_and(|s| {
-            let val = strip_tmux_option_name(&s, "allow-passthrough");
-            val == "on" || val == "all"
-        })
+        .is_some_and(|s| matches!(s.trim(), "on" | "all"))
 }
 
 /// Parse the running tmux version string into (major, minor).
@@ -3034,38 +3037,23 @@ mod tests {
     }
 
     #[test]
-    fn strip_tmux_option_name_handles_inherited_asterisk() {
-        // Set on this pane directly: no asterisk.
+    fn tmux_passthrough_args_target_the_calling_pane() {
         assert_eq!(
-            strip_tmux_option_name("allow-passthrough on", "allow-passthrough"),
-            "on"
+            tmux_passthrough_args(Some("%3")),
+            [
+                "show-options",
+                "-p",
+                "-A",
+                "-v",
+                "-t",
+                "%3",
+                "allow-passthrough"
+            ]
         );
-        assert_eq!(
-            strip_tmux_option_name("allow-passthrough all", "allow-passthrough"),
-            "all"
-        );
-        // Inherited from session/global via `-A`: asterisk attached to the
-        // name, not the value.
-        assert_eq!(
-            strip_tmux_option_name("allow-passthrough* off", "allow-passthrough"),
-            "off"
-        );
-        assert_eq!(
-            strip_tmux_option_name("allow-passthrough* on", "allow-passthrough"),
-            "on"
-        );
-        assert_eq!(
-            strip_tmux_option_name("allow-passthrough* all", "allow-passthrough"),
-            "all"
-        );
-        // Real `Command::output()` stdout keeps the trailing newline.
-        assert_eq!(
-            strip_tmux_option_name("allow-passthrough on\n", "allow-passthrough"),
-            "on"
-        );
-        // Malformed/empty input must not panic and must not match a truthy value.
-        assert_eq!(strip_tmux_option_name("", "allow-passthrough"), "");
-        assert_eq!(strip_tmux_option_name("garbage", "allow-passthrough"), "");
+        // Without a usable $TMUX_PANE, let tmux pick the pane.
+        let untargeted = ["show-options", "-p", "-A", "-v", "allow-passthrough"];
+        assert_eq!(tmux_passthrough_args(None), untargeted);
+        assert_eq!(tmux_passthrough_args(Some("")), untargeted);
     }
 
     /// When a Kitty-compatible terminal (e.g. Ghostty) is detected inside tmux
@@ -3075,7 +3063,7 @@ mod tests {
     /// indicator for each U+10EEEE placeholder character.
     ///
     /// In the CI test environment no tmux server is running, so
-    /// `tmux show-options -p -A allow-passthrough` exits with an error and
+    /// `tmux show-options … allow-passthrough` exits with an error and
     /// `tmux_allows_passthrough()` returns `false`.  The test exploits this to
     /// exercise the fallback path without needing a mock.
     #[test]
