@@ -1,5 +1,7 @@
 use crossterm::style::Color;
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, Event, HeadingLevel, MetadataBlockKind, Options, Parser, Tag, TagEnd,
+};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, Style as SynStyle, ThemeSet};
 use syntect::parsing::SyntaxSet;
@@ -56,6 +58,10 @@ struct Renderer<'a> {
     // Link state
     in_link: bool,
     link_url: String,
+
+    // Frontmatter state
+    in_metadata: bool,
+    metadata_content: String,
 
     // Image state
     in_image: bool,
@@ -116,6 +122,8 @@ impl<'a> Renderer<'a> {
             table_current_row: Vec::new(),
             in_link: false,
             link_url: String::new(),
+            in_metadata: false,
+            metadata_content: String::new(),
             in_image: false,
             image_url: String::new(),
             image_alt: String::new(),
@@ -175,6 +183,81 @@ impl<'a> Renderer<'a> {
         style
     }
 
+    /// Renders a frontmatter block, one source line per output line.
+    ///
+    /// This only styles: apart from the `-` of a YAML list element becoming a
+    /// bullet, every emitted line reads exactly like its source, so a
+    /// misjudged key costs a color and never corrupts a value.
+    fn render_metadata(&mut self, kind: MetadataBlockKind) {
+        let content = std::mem::take(&mut self.metadata_content);
+        // Frontmatter is key/value data like JSON, so it shares those colors
+        let key_style = Style {
+            fg: Some(self.theme.json_key),
+            bold: true,
+            ..Default::default()
+        };
+        let value_style = Style {
+            fg: Some(self.theme.json_string),
+            ..Default::default()
+        };
+        let separator_style = Style {
+            fg: Some(self.theme.overlay_muted),
+            ..Default::default()
+        };
+        let bullet_style = Style {
+            fg: Some(self.theme.bullet),
+            ..Default::default()
+        };
+
+        for raw in content.lines() {
+            let body = raw.trim_start();
+            if body.is_empty() {
+                // Not push_empty_line(), which would collapse runs of them
+                self.lines.push(Line::empty());
+                continue;
+            }
+
+            let indent = &raw[..raw.len() - body.len()];
+            if !indent.is_empty() {
+                self.push_span(indent, value_style.clone());
+            }
+
+            let entry = match kind {
+                MetadataBlockKind::YamlStyle => {
+                    // What follows a list marker may still be a `key: value` pair
+                    let (rest, top_level) = match strip_yaml_list_marker(body) {
+                        Some(item) => {
+                            let rest = item.trim_start();
+                            let padding = &item[..item.len() - rest.len()];
+                            self.push_span(&format!("•{}", padding), bullet_style.clone());
+                            (rest, false)
+                        }
+                        None => (body, indent.is_empty()),
+                    };
+                    split_yaml_entry(rest, top_level).ok_or(rest)
+                }
+                MetadataBlockKind::PlusesStyle => split_toml_entry(body).ok_or(body),
+            };
+
+            match entry {
+                Ok((key, separator, value)) => {
+                    self.push_span(key, key_style.clone());
+                    self.push_span(separator, separator_style.clone());
+                    if !value.is_empty() {
+                        self.push_span(value, value_style.clone());
+                    }
+                }
+                // Nothing follows the marker of an empty list element
+                Err("") => {}
+                Err(text) => self.push_span(text, value_style.clone()),
+            }
+
+            self.flush_line();
+        }
+
+        self.push_empty_line();
+    }
+
     fn push_span(&mut self, text: &str, style: Style) {
         self.current_spans.push(StyledSpan {
             text: text.to_string(),
@@ -194,12 +277,16 @@ impl<'a> Renderer<'a> {
                     text: BLOCKQUOTE_PREFIX.to_string(),
                     style: Style {
                         fg: Some(self.theme.blockquote_bar),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 });
             }
             spans.append(&mut self.current_spans);
-            self.lines.push(Line { spans, meta });
+            self.lines.push(Line {
+                spans,
+                meta,
+                ..Default::default()
+            });
         }
     }
 
@@ -211,14 +298,23 @@ impl<'a> Renderer<'a> {
         }
         if self.in_blockquote {
             self.lines.push(Line {
-                spans: vec![StyledSpan {
-                    text: BLOCKQUOTE_PREFIX_TRIMMED.to_string(),
-                    style: Style {
-                        fg: Some(self.theme.blockquote_bar),
-                        ..Default::default()
+                spans: vec![
+                    StyledSpan {
+                        text: BLOCKQUOTE_PREFIX_TRIMMED.to_string(),
+                        style: Style {
+                            fg: Some(self.theme.blockquote_bar),
+                            ..Style::frame()
+                        },
                     },
-                }],
+                    // Zero-width content, so a copy keeps the blank line instead
+                    // of dropping the row as pure frame.
+                    StyledSpan {
+                        text: String::new(),
+                        style: Style::default(),
+                    },
+                ],
                 meta: LineMeta::None,
+                ..Default::default()
             });
         } else {
             self.lines.push(Line::empty());
@@ -302,7 +398,7 @@ impl<'a> Renderer<'a> {
             text: "  ╭─".to_string(),
             style: Style {
                 fg: Some(border_fg),
-                ..Default::default()
+                ..Style::frame()
             },
         }];
         if !label.is_empty() {
@@ -310,7 +406,7 @@ impl<'a> Renderer<'a> {
                 text: label,
                 style: Style {
                     fg: Some(label_fg),
-                    ..Default::default()
+                    ..Style::frame()
                 },
             });
         }
@@ -318,12 +414,16 @@ impl<'a> Renderer<'a> {
             text: format!("{}╮", "─".repeat(dashes_after)),
             style: Style {
                 fg: Some(border_fg),
-                ..Default::default()
+                ..Style::frame()
             },
         });
         self.lines.push(Line {
             spans: top_spans,
-            meta: LineMeta::CodeContent { block_id },
+            meta: LineMeta::CodeContent {
+                block_id,
+                diagram: false,
+            },
+            ..Default::default()
         });
 
         // Code lines
@@ -333,14 +433,14 @@ impl<'a> Renderer<'a> {
                     text: "  │".to_string(),
                     style: Style {
                         fg: Some(border_fg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 },
                 StyledSpan {
                     text: " ".to_string(),
                     style: Style {
                         bg: Some(code_bg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 },
             ];
@@ -355,11 +455,12 @@ impl<'a> Renderer<'a> {
                     style: Style {
                         fg: Some(self.theme.line_number),
                         bg: Some(code_bg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 });
             }
 
+            let mut has_content = false;
             if let Ok(ranges) = highlighter.highlight_line(line_str, self.syntax_set) {
                 for (syn_style, text) in ranges {
                     let trimmed = text.trim_end_matches('\n').trim_end_matches('\r');
@@ -371,6 +472,7 @@ impl<'a> Renderer<'a> {
                             text: trimmed.to_string(),
                             style,
                         });
+                        has_content = true;
                     }
                 }
             } else {
@@ -383,6 +485,10 @@ impl<'a> Renderer<'a> {
                         ..Default::default()
                     },
                 });
+                has_content = true;
+            }
+            if !has_content {
+                spans.push(empty_code_content(code_bg));
             }
 
             let padding = content_width.saturating_sub(char_count) + 1;
@@ -390,20 +496,24 @@ impl<'a> Renderer<'a> {
                 text: " ".repeat(padding),
                 style: Style {
                     bg: Some(code_bg),
-                    ..Default::default()
+                    ..Style::frame()
                 },
             });
             spans.push(StyledSpan {
                 text: "│".to_string(),
                 style: Style {
                     fg: Some(border_fg),
-                    ..Default::default()
+                    ..Style::frame()
                 },
             });
 
             self.lines.push(Line {
                 spans,
-                meta: LineMeta::CodeContent { block_id },
+                meta: LineMeta::CodeContent {
+                    block_id,
+                    diagram: false,
+                },
+                ..Default::default()
             });
         }
 
@@ -413,10 +523,14 @@ impl<'a> Renderer<'a> {
                 text: format!("  ╰{}╯", "─".repeat(inner_width)),
                 style: Style {
                     fg: Some(border_fg),
-                    ..Default::default()
+                    ..Style::frame()
                 },
             }],
-            meta: LineMeta::CodeContent { block_id },
+            meta: LineMeta::CodeContent {
+                block_id,
+                diagram: false,
+            },
+            ..Default::default()
         });
     }
 
@@ -443,25 +557,29 @@ impl<'a> Renderer<'a> {
                     text: "  ╭─".to_string(),
                     style: Style {
                         fg: Some(border_fg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 },
                 StyledSpan {
                     text: label.to_string(),
                     style: Style {
                         fg: Some(label_fg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 },
                 StyledSpan {
                     text: format!("{}╮", "─".repeat(dashes_after)),
                     style: Style {
                         fg: Some(border_fg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 },
             ],
-            meta: LineMeta::CodeContent { block_id },
+            meta: LineMeta::CodeContent {
+                block_id,
+                diagram: true,
+            },
+            ..Default::default()
         });
 
         // Diagram content rows
@@ -471,14 +589,14 @@ impl<'a> Renderer<'a> {
                     text: "  │".to_string(),
                     style: Style {
                         fg: Some(border_fg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 },
                 StyledSpan {
                     text: " ".to_string(),
                     style: Style {
                         bg: Some(code_bg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 },
             ];
@@ -487,27 +605,35 @@ impl<'a> Renderer<'a> {
                 .iter()
                 .map(|s| UnicodeWidthStr::width(s.text.as_str()))
                 .sum();
-            spans.extend(row_spans.iter().cloned());
+            if row_spans.is_empty() {
+                spans.push(empty_code_content(code_bg));
+            } else {
+                spans.extend(row_spans.iter().cloned());
+            }
 
             let padding = content_width.saturating_sub(row_width) + 1;
             spans.push(StyledSpan {
                 text: " ".repeat(padding),
                 style: Style {
                     bg: Some(code_bg),
-                    ..Default::default()
+                    ..Style::frame()
                 },
             });
             spans.push(StyledSpan {
                 text: "│".to_string(),
                 style: Style {
                     fg: Some(border_fg),
-                    ..Default::default()
+                    ..Style::frame()
                 },
             });
 
             self.lines.push(Line {
                 spans,
-                meta: LineMeta::CodeContent { block_id },
+                meta: LineMeta::CodeContent {
+                    block_id,
+                    diagram: true,
+                },
+                ..Default::default()
             });
         }
 
@@ -517,14 +643,20 @@ impl<'a> Renderer<'a> {
                 text: format!("  ╰{}╯", "─".repeat(inner_width)),
                 style: Style {
                     fg: Some(border_fg),
-                    ..Default::default()
+                    ..Style::frame()
                 },
             }],
-            meta: LineMeta::CodeContent { block_id },
+            meta: LineMeta::CodeContent {
+                block_id,
+                diagram: true,
+            },
+            ..Default::default()
         });
     }
 
     fn emit_table(&mut self) {
+        const MIN_COLUMN_WIDTH: usize = 3;
+
         let border_fg = self.theme.table_border;
         let header_fg = self.theme.table_header;
 
@@ -537,7 +669,7 @@ impl<'a> Renderer<'a> {
             return;
         }
 
-        let mut col_widths = vec![0usize; num_cols];
+        let mut col_widths = vec![MIN_COLUMN_WIDTH; num_cols];
         for row in &all_rows {
             for (i, cell) in row.iter().enumerate() {
                 if i < num_cols {
@@ -555,6 +687,7 @@ impl<'a> Renderer<'a> {
         let available = self.width.saturating_sub(overhead);
 
         if available > 0 && total_natural > available {
+            let available = available.max(MIN_COLUMN_WIDTH * num_cols);
             let fair_share = available / num_cols;
             let mut fixed_width = 0usize;
             let flex_natural: usize = col_widths.iter().filter(|&&w| w > fair_share).sum();
@@ -575,21 +708,22 @@ impl<'a> Renderer<'a> {
                     if flex_remaining == 0 {
                         *w = remaining;
                     } else if let Some(share) = (*w * flex_available).checked_div(flex_natural) {
-                        let share = share.max(3);
+                        // Reserve enough room for the remaining columns' minimum widths.
+                        let max_width = remaining - MIN_COLUMN_WIDTH * flex_remaining;
+                        let share = share.clamp(MIN_COLUMN_WIDTH, max_width);
                         *w = share;
-                        remaining = remaining.saturating_sub(share);
+                        remaining -= share;
                     }
                 }
             }
         }
 
-        for w in &mut col_widths {
-            *w = (*w).max(3);
-        }
-
+        // Frame, not content: the rules and column separators are stripped from
+        // copied text. Cell padding deliberately stays content so a pasted table
+        // keeps its column alignment instead of collapsing to "ab".
         let border_style = Style {
             fg: Some(border_fg),
-            ..Default::default()
+            ..Style::frame()
         };
 
         let make_rule = |left: &str, mid: &str, right: &str, widths: &[usize]| -> Line {
@@ -607,6 +741,7 @@ impl<'a> Renderer<'a> {
                     style: border_style.clone(),
                 }],
                 meta: LineMeta::None,
+                ..Default::default()
             }
         };
 
@@ -619,7 +754,7 @@ impl<'a> Renderer<'a> {
                 .iter()
                 .enumerate()
                 .map(|(col_idx, cell)| {
-                    let cw = col_widths.get(col_idx).copied().unwrap_or(3);
+                    let cw = col_widths.get(col_idx).copied().unwrap_or(MIN_COLUMN_WIDTH);
                     wrap_cell(cell, cw)
                 })
                 .collect();
@@ -691,6 +826,7 @@ impl<'a> Renderer<'a> {
                 self.lines.push(Line {
                     spans,
                     meta: LineMeta::None,
+                    ..Default::default()
                 });
             }
 
@@ -717,13 +853,18 @@ impl<'a> Renderer<'a> {
                         self.lines.push(Line {
                             spans: vec![StyledSpan {
                                 text: "─".repeat(self.width.min(60)),
+                                // Invented by the renderer — there is no rule in
+                                // the source, so it must not reach the clipboard.
+                                // `Event::Rule` below is the opposite case: that
+                                // one is a real `---` and stays content.
                                 style: Style {
                                     fg: Some(self.theme.heading_separator),
                                     dim: true,
-                                    ..Default::default()
+                                    ..Style::frame()
                                 },
                             }],
                             meta: LineMeta::None,
+                            ..Default::default()
                         });
                         self.push_empty_line();
                     } else {
@@ -799,10 +940,11 @@ impl<'a> Renderer<'a> {
                                 style: Style {
                                     fg: Some(self.theme.h1),
                                     dim: true,
-                                    ..Default::default()
+                                    ..Style::frame()
                                 },
                             }],
                             meta: LineMeta::None,
+                            ..Default::default()
                         });
                     }
                 }
@@ -824,9 +966,12 @@ impl<'a> Renderer<'a> {
                 self.in_blockquote = false;
                 // Remove trailing bar-only empty line left by paragraph end
                 if let Some(last) = self.lines.last() {
-                    let is_bar_only = last.spans.len() == 1
-                        && (last.spans[0].text == BLOCKQUOTE_PREFIX_TRIMMED
-                            || last.spans[0].text == BLOCKQUOTE_PREFIX);
+                    // The bar may be followed by the zero-width content marker
+                    // that `push_empty_line` adds.
+                    let is_bar_only = last.spans.split_first().is_some_and(|(bar, rest)| {
+                        (bar.text == BLOCKQUOTE_PREFIX_TRIMMED || bar.text == BLOCKQUOTE_PREFIX)
+                            && rest.iter().all(|s| s.text.is_empty())
+                    });
                     if is_bar_only {
                         self.lines.pop();
                     }
@@ -916,6 +1061,15 @@ impl<'a> Renderer<'a> {
                 self.in_link = false;
             }
 
+            Event::Start(Tag::MetadataBlock(_)) => {
+                self.in_metadata = true;
+                self.metadata_content.clear();
+            }
+            Event::End(TagEnd::MetadataBlock(kind)) => {
+                self.in_metadata = false;
+                self.render_metadata(kind);
+            }
+
             // Image handling
             Event::Start(Tag::Image { dest_url, .. }) => {
                 self.in_image = true;
@@ -945,6 +1099,7 @@ impl<'a> Renderer<'a> {
                             row,
                             total_rows,
                         },
+                        ..Default::default()
                     });
                 }
 
@@ -1006,7 +1161,9 @@ impl<'a> Renderer<'a> {
             }
 
             Event::Text(text) => {
-                if self.in_image {
+                if self.in_metadata {
+                    self.metadata_content.push_str(&text);
+                } else if self.in_image {
                     self.image_alt.push_str(&text);
                 } else if self.in_table {
                     let mut style = self.current_style();
@@ -1092,6 +1249,7 @@ impl<'a> Renderer<'a> {
                         },
                     }],
                     meta: LineMeta::SlideBreak,
+                    ..Default::default()
                 });
                 self.push_empty_line();
             }
@@ -1263,12 +1421,18 @@ fn wrap_cell(spans: &[StyledSpan], width: usize) -> Vec<Vec<StyledSpan>> {
                             while i < chars.len() {
                                 let cw =
                                     unicode_width::UnicodeWidthChar::width(chars[i]).unwrap_or(0);
-                                if chunk_w + cw > width - col && chunk_w > 0 {
+                                if chunk_w + cw > width - col && col + chunk_w > 0 {
                                     break;
                                 }
                                 chunk.push(chars[i]);
                                 chunk_w += cw;
                                 i += 1;
+                            }
+                            if chunk.is_empty() {
+                                // A wide character does not fit in the last cell.
+                                lines.push(std::mem::take(&mut current));
+                                col = 0;
+                                continue;
                             }
                             col += chunk_w;
                             current.push(StyledSpan {
@@ -1289,6 +1453,23 @@ fn wrap_cell(spans: &[StyledSpan], width: usize) -> Vec<Vec<StyledSpan>> {
     lines
 }
 
+/// A zero-width content span for a code-block row that has no text of its own.
+///
+/// A blank line inside a fenced block produces no highlighted spans, which would
+/// leave the row built entirely from `Style::frame()` — indistinguishable from
+/// the block's top and bottom borders, so a copied selection would drop the
+/// blank line rather than preserve it. This marks the row as content without
+/// drawing anything or contributing a character to the copy.
+fn empty_code_content(code_bg: Color) -> StyledSpan {
+    StyledSpan {
+        text: String::new(),
+        style: Style {
+            bg: Some(code_bg),
+            ..Default::default()
+        },
+    }
+}
+
 fn syntect_to_style(syn: SynStyle) -> Style {
     Style {
         fg: Some(Color::Rgb {
@@ -1301,6 +1482,80 @@ fn syntect_to_style(syn: SynStyle) -> Style {
         underline: syn.font_style.contains(FontStyle::UNDERLINE),
         ..Default::default()
     }
+}
+
+/// Byte length of the quoted string `text` starts with, quotes included.
+/// `None` when it does not start with a quote or the quote never closes.
+fn quoted_len(text: &str) -> Option<usize> {
+    let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let mut escaped = false;
+    for (i, c) in text.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote == '"' {
+            escaped = true;
+        } else if c == quote {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+/// What follows the `-` of a YAML list element, leading whitespace included.
+/// As in YAML, the dash only counts when whitespace or the end of the line
+/// follows it, so `-5` and `--flag` are plain values.
+fn strip_yaml_list_marker(text: &str) -> Option<&str> {
+    text.strip_prefix('-')
+        .filter(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+}
+
+/// Splits a YAML `key: value` line into key, separator and value, which
+/// concatenate back to `text`. The value keeps its leading whitespace.
+///
+/// As in YAML, a colon only separates when whitespace or the end of the line
+/// follows it, so `https://…` and `12:30` stay whole. An unquoted key with
+/// spaces is only accepted at the `top_level`: anywhere deeper the line may be
+/// the continuation of a wrapped value.
+fn split_yaml_entry(text: &str, top_level: bool) -> Option<(&str, &str, &str)> {
+    let separates = |i: usize| {
+        text[i..]
+            .strip_prefix(':')
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+    };
+
+    let colon = if text.starts_with(['"', '\'']) {
+        quoted_len(text).filter(|&i| separates(i))?
+    } else if text.starts_with(['#', '{', '[']) {
+        // Comments and flow collections
+        return None;
+    } else {
+        let colon = text
+            .match_indices(':')
+            .map(|(i, _)| i)
+            .find(|&i| separates(i))?;
+        if colon == 0 || (!top_level && text[..colon].contains(' ')) {
+            return None;
+        }
+        colon
+    };
+
+    Some((&text[..colon], &text[colon..=colon], &text[colon + 1..]))
+}
+
+/// Splits a TOML `key = value` line into key, separator and value, which
+/// concatenate back to `text`. The separator carries the whitespace before the
+/// `=`, the value the whitespace after it.
+fn split_toml_entry(text: &str) -> Option<(&str, &str, &str)> {
+    let key_len = quoted_len(text).unwrap_or_else(|| {
+        text.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .unwrap_or(text.len())
+    });
+    if key_len == 0 {
+        return None;
+    }
+    let (key, rest) = text.split_at(key_len);
+    let value = rest.trim_start().strip_prefix('=')?;
+    Some((key, &rest[..rest.len() - value.len()], value))
 }
 
 /// Convert basic LaTeX math to Unicode approximation
@@ -1558,6 +1813,39 @@ pub fn render(
     render_with(input, width, theme, line_numbers, &res)
 }
 
+/// Processes the frontmatter `input` opens with, if any, and returns the offset
+/// the document body starts at.
+///
+/// pulldown-cmark accepts metadata blocks anywhere in a document, which would
+/// swallow the text between two `---` rules or slide separators. So its
+/// metadata options are enabled only here, and only for a block at offset 0.
+fn process_frontmatter(renderer: &mut Renderer, input: &str, mut options: Options) -> usize {
+    if !input.starts_with("---") && !input.starts_with("+++") {
+        return 0;
+    }
+    options.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    options.insert(Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS);
+
+    let mut events = Parser::new_ext(input, options)
+        .into_offset_iter()
+        .peekable();
+    if !matches!(
+        events.peek(),
+        Some((Event::Start(Tag::MetadataBlock(_)), range)) if range.start == 0
+    ) {
+        return 0;
+    }
+
+    for (event, range) in events {
+        let end = matches!(event, Event::End(TagEnd::MetadataBlock(_))).then_some(range.end);
+        renderer.process(event, range);
+        if let Some(end) = end {
+            return end;
+        }
+    }
+    input.len()
+}
+
 pub fn render_with(
     input: &str,
     width: usize,
@@ -1580,10 +1868,13 @@ pub fn render_with(
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_MATH);
 
-    let parser = Parser::new_ext(input, options);
+    let body_start = process_frontmatter(&mut renderer, input, options);
+
+    let parser = Parser::new_ext(&input[body_start..], options);
 
     for (event, range) in parser.into_offset_iter() {
-        renderer.process(event, range);
+        // The renderer indexes into the whole source
+        renderer.process(event, range.start + body_start..range.end + body_start);
     }
 
     renderer.flush_line();
@@ -1608,6 +1899,237 @@ mod tests {
 
     fn line_text(line: &Line) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    // ── Frontmatter ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn yaml_frontmatter_renders_one_entry_per_line() {
+        let input = "---\ntitle: Doc\nauthor: Foobar\ntags:\n  - one\n  - two\n---\n\nBody";
+        let (lines, _) = render_test(input);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(texts[0], "title: Doc");
+        assert_eq!(texts[1], "author: Foobar");
+        assert_eq!(texts[2], "tags:");
+        assert_eq!(texts[3], "  • one");
+        assert_eq!(texts[4], "  • two");
+        assert!(texts.iter().any(|t| t == "Body"));
+    }
+
+    #[test]
+    fn yaml_frontmatter_produces_no_slide_break() {
+        let input = "---\ntitle: Doc\n---\n\nBody";
+        let (lines, _) = render_test(input);
+        assert!(!lines.iter().any(|l| matches!(l.meta, LineMeta::SlideBreak)));
+    }
+
+    #[test]
+    fn yaml_frontmatter_text_matches_source() {
+        let source = [
+            "url: https://example.com/a",
+            "time: 12:30",
+            "url:https://example.com",
+            "aligned:   value",
+            "\"my key\": v",
+            "my key: v",
+            "# note: comment",
+            "desc: |",
+            "  see http://a.b/c",
+            "  note:this",
+            "empty:",
+        ];
+        let input = format!("---\n{}\n---\n\nBody", source.join("\n"));
+        let (lines, _) = render_test(&input);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(texts[..source.len()], source);
+        assert!(
+            lines[..source.len()]
+                .iter()
+                .all(|l| l.spans.iter().all(|s| !s.text.is_empty()))
+        );
+    }
+
+    #[test]
+    fn yaml_frontmatter_list_items_keep_their_colons() {
+        let input = "---\n- https://example.com/a\n- 12:30\n- foo:bar\n-   name: x\n---\n\nBody";
+        let (lines, _) = render_test(input);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(
+            texts[..4],
+            [
+                "• https://example.com/a",
+                "• 12:30",
+                "• foo:bar",
+                "•   name: x"
+            ]
+        );
+    }
+
+    #[test]
+    fn toml_frontmatter_styles_keys_and_keeps_text() {
+        let source = [
+            "title = \"Doc\"",
+            "url=\"https://example.com\"",
+            "[extra]",
+            "tags = [",
+            "  \"a = b\",",
+            "]",
+        ];
+        let input = format!("+++\n{}\n+++\n\nBody", source.join("\n"));
+        let (lines, _) = render_test(&input);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(texts[..source.len()], source);
+
+        let key_color = Some(Theme::dark().json_key);
+        assert_eq!(lines[0].spans[0].text, "title");
+        assert_eq!(lines[0].spans[0].style.fg, key_color);
+        assert_eq!(lines[1].spans[0].text, "url");
+        assert_eq!(lines[1].spans[0].style.fg, key_color);
+    }
+
+    #[test]
+    fn split_yaml_entry_only_splits_on_mapping_colons() {
+        assert_eq!(split_yaml_entry("a: b: c", true), Some(("a", ":", " b: c")));
+        assert_eq!(split_yaml_entry("a:", false), Some(("a", ":", "")));
+        assert_eq!(
+            split_yaml_entry("ns:key: v", false),
+            Some(("ns:key", ":", " v"))
+        );
+        assert_eq!(
+            split_yaml_entry("\"a: \\\"b\": c", false),
+            Some(("\"a: \\\"b\"", ":", " c"))
+        );
+        assert_eq!(
+            split_yaml_entry("my key: v", true),
+            Some(("my key", ":", " v"))
+        );
+        for text in [
+            "https://x.io",
+            "12:30",
+            "\"a: b\"",
+            "\"a: b",
+            ": v",
+            "{a: 1}",
+            "# a: b",
+        ] {
+            assert_eq!(split_yaml_entry(text, true), None, "{text}");
+        }
+        assert_eq!(split_yaml_entry("wrapped text: more", false), None);
+    }
+
+    #[test]
+    fn split_toml_entry_accepts_bare_and_quoted_keys() {
+        assert_eq!(split_toml_entry("a.b = 1"), Some(("a.b", " =", " 1")));
+        assert_eq!(
+            split_toml_entry("\"a = b\"=1"),
+            Some(("\"a = b\"", "=", "1"))
+        );
+        for text in ["[table]", "\"a = b\",", "# a = b", "= 1", "plain"] {
+            assert_eq!(split_toml_entry(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn frontmatter_accepts_crlf_line_endings() {
+        let (lines, _) = render_test("---\r\ntitle: Doc\r\n---\r\n\r\nBody");
+        assert_eq!(line_text(&lines[0]), "title: Doc");
+    }
+
+    #[test]
+    fn empty_or_unclosed_frontmatter_is_a_rule() {
+        for input in ["---\n---\n\nBody", "---\ntitle: x\n\nnever closed"] {
+            let (lines, _) = render_test(input);
+            assert!(matches!(lines[0].meta, LineMeta::SlideBreak), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn leading_rule_without_blank_line_is_frontmatter() {
+        // A deck that opens with `---` needs a blank line after it
+        let (lines, _) = render_test("---\n# One\n---\n\n# Two");
+        assert_eq!(line_text(&lines[0]), "# One");
+
+        let (lines, _) = render_test("---\n\n# One\n\n---\n\n# Two");
+        let breaks = lines
+            .iter()
+            .filter(|l| matches!(l.meta, LineMeta::SlideBreak))
+            .count();
+        assert_eq!(breaks, 2);
+        assert!(lines.iter().any(|l| line_text(l) == "One"));
+    }
+
+    #[test]
+    fn rules_after_the_first_line_are_not_frontmatter() {
+        let count_breaks = |input: &str| {
+            let (lines, _) = render_test(input);
+            assert!(
+                !lines.iter().any(|l| line_text(l).contains("##")),
+                "{input:?}"
+            );
+            lines
+                .iter()
+                .filter(|l| matches!(l.meta, LineMeta::SlideBreak))
+                .count()
+        };
+        let deck = "# One\n\n---\n## Two\n- point\n---\n## Three\n";
+        assert_eq!(count_breaks(deck), 2);
+        // Also when the deck itself has frontmatter
+        assert_eq!(count_breaks(&format!("---\ntitle: x\n---\n{deck}")), 2);
+        assert_eq!(count_breaks("---\na: 1\n---\n\n---\n## Two\n\n---\n"), 2);
+        // A blank first line already makes it a rule
+        assert_eq!(count_breaks("\n---\n## One\n\n---\n"), 2);
+        assert_eq!(count_breaks("Intro\n\n+++\na = 1\n+++\n"), 0);
+    }
+
+    #[test]
+    fn body_after_frontmatter_matches_body_alone() {
+        // Task checkboxes look their source position up in the whole document
+        let body = "# Title\n\n- [ ] todo\n- [x] done\n\n[a][r] é\n\n[r]: https://x.io\n";
+        let (alone, _) = render_test(body);
+        for front in [
+            "---\ntitle: é\n---\n",
+            "---\r\ntitle: x\r\n---  \r\n",
+            "+++\na = 1\n+++\n",
+        ] {
+            let source = format!("{front}{body}");
+            let (lines, _) = render_test(&source);
+            let tail = &lines[lines.len() - alone.len()..];
+            for (line, expected) in tail.iter().zip(&alone) {
+                assert_eq!(line_text(line), line_text(expected));
+            }
+            let brackets: Vec<&str> = lines
+                .iter()
+                .filter_map(|l| match l.meta {
+                    LineMeta::TaskItem { bracket_offset, .. } => {
+                        Some(&source[bracket_offset..bracket_offset + 3])
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(brackets, ["[ ]", "[x]"]);
+        }
+    }
+
+    #[test]
+    fn yaml_frontmatter_keeps_blank_lines() {
+        let (lines, _) = render_test("---\na: |\n  x\n\n\n  y\nb: 2\n---\n\nBody");
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(
+            texts[..8],
+            ["a: |", "  x", "", "", "  y", "b: 2", "", "Body"]
+        );
+    }
+
+    #[test]
+    fn yaml_frontmatter_recognizes_every_list_marker() {
+        let (lines, _) = render_test("---\n-\tx\n-\n  name: y\n- \n-5\n--flag\n---\n\nBody");
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(texts[..6], ["•\tx", "•", "  name: y", "• ", "-5", "--flag"]);
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.spans.iter().all(|s| !s.text.is_empty()))
+        );
     }
 
     // ── Headings ────────────────────────────────────────────────────────────
@@ -1649,6 +2171,52 @@ mod tests {
             })
             .collect();
         assert_eq!(levels, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    fn assert_table_fits(input: &str, width: usize) {
+        let (lines, _) = render(input, width, &Theme::dark(), false);
+        assert!(line_text(&lines[0]).ends_with('╮'));
+        for line in lines.iter().filter(|line| !line.spans.is_empty()) {
+            assert_eq!(line.display_width(), width, "{}", line_text(line));
+        }
+    }
+
+    #[test]
+    fn table_wrap_accounts_for_short_column_minimum() {
+        let input = "| ID | Description |\n| --- | --- |\n| 12 | Something long enough to wrap onto another line |";
+        assert_table_fits(input, 31);
+    }
+
+    #[test]
+    fn table_wrap_accounts_for_minimum_at_natural_width_boundary() {
+        let input = "| A | LongName |\n| --- | --- |\n| b | value |";
+        assert_table_fits(input, 18);
+    }
+
+    #[test]
+    fn table_wrap_reserves_minimum_for_later_flexible_columns() {
+        let input = format!(
+            "| Main | Secondary | Tertiary |\n| --- | --- | --- |\n| {} | second | third |",
+            "x".repeat(200)
+        );
+        assert_table_fits(&input, 32);
+    }
+
+    #[test]
+    fn table_wrap_keeps_wide_characters_inside_odd_width_columns() {
+        let input = format!(
+            "| ID | Text |\n| --- | --- |\n| 12 | {} |",
+            "漢字".repeat(20)
+        );
+        assert_table_fits(&input, 23);
+    }
+
+    #[test]
+    fn table_that_fits_retains_natural_widths() {
+        let input = "| ID | Name |\n| --- | --- |\n| 12 | Ada |";
+        let (lines, _) = render_test(input);
+        assert_eq!(line_text(&lines[0]), "  ╭─────┬──────╮");
+        assert_eq!(line_text(&lines[1]), "  │ ID  │ Name │");
     }
 
     // ── Code blocks ─────────────────────────────────────────────────────────
