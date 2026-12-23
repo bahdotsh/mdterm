@@ -38,7 +38,7 @@ struct Cli {
     #[arg(long, short = 'T')]
     theme: Option<String>,
 
-    /// Display width override (0 = auto)
+    /// Maximum display width (0 = terminal width)
     #[arg(long, short = 'w', default_value = "0")]
     width: usize,
 
