@@ -28,3 +28,26 @@ fn help_shows_project_links() {
         assert!(stdout.contains(&format!("{repo}/issues")), "{stdout}");
     }
 }
+
+#[test]
+fn broken_config_file_is_reported() {
+    let config = std::env::temp_dir().join(format!("mdterm-cli-{}", std::process::id()));
+    std::fs::create_dir_all(config.join("mdterm")).unwrap();
+    std::fs::write(
+        config.join("mdterm/config.toml"),
+        "[keybindings]\nscroll_down = \"n\"\nscroll_down = \"e\"\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_mdterm"))
+        .arg("README.md")
+        .env("XDG_CONFIG_HOME", &config)
+        .output();
+    std::fs::remove_dir_all(&config).unwrap();
+
+    let output = output.unwrap();
+    assert!(output.status.success());
+    assert!(!output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("config.toml"), "{stderr}");
+    assert!(stderr.contains("duplicate key"), "{stderr}");
+}

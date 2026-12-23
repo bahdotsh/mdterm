@@ -6,6 +6,7 @@ mod file_picker;
 mod highlight;
 mod image;
 mod json;
+mod keymap;
 mod markdown;
 mod picker_overlay;
 mod screen;
@@ -147,6 +148,10 @@ fn main() {
 
     // Interactive or piped
     if interactive {
+        let (keys, warnings) = keymap::KeyMap::from_config(&config.keybindings);
+        for warning in warnings {
+            eprintln!("Warning: keybindings: {warning}");
+        }
         let opts = viewer::ViewerOptions {
             files,
             initial_content: content,
@@ -156,6 +161,7 @@ fn main() {
             slide_mode: cli.slides,
             line_numbers,
             width_override: if width > 0 { Some(width) } else { None },
+            keys,
             picker_root,
         };
         if let Err(e) = viewer::run(opts) {

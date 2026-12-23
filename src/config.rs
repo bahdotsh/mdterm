@@ -13,6 +13,10 @@ pub struct Config {
     /// Theme file names (without `.toml`) overriding the built-in themes.
     pub theme_dark: Option<String>,
     pub theme_light: Option<String>,
+    /// Checked by `KeyMap::from_config()`, so that one bad entry doesn't discard
+    /// the rest of the file.
+    #[serde(default)]
+    pub keybindings: toml::Table,
 }
 
 fn default_theme() -> String {
@@ -27,6 +31,7 @@ impl Default for Config {
             width: 0,
             theme_dark: None,
             theme_light: None,
+            keybindings: toml::Table::new(),
         }
     }
 }
@@ -35,9 +40,15 @@ impl Config {
     pub fn load() -> Self {
         if let Some(path) = config_path()
             && let Ok(contents) = fs::read_to_string(&path)
-            && let Ok(config) = toml::from_str(&contents)
         {
-            return config;
+            match toml::from_str(&contents) {
+                Ok(config) => return config,
+                Err(e) => eprintln!(
+                    "Warning: ignoring '{}': {}",
+                    path.display(),
+                    e.to_string().trim_end()
+                ),
+            }
         }
         Config::default()
     }
