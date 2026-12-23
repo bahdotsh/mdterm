@@ -185,7 +185,7 @@ impl<'a> Renderer<'a> {
 
     /// Renders a frontmatter block, one source line per output line.
     ///
-    /// This only styles: apart from the `- ` of a YAML list element becoming a
+    /// This only styles: apart from the `-` of a YAML list element becoming a
     /// bullet, every emitted line reads exactly like its source, so a
     /// misjudged key costs a color and never corrupts a value.
     fn render_metadata(&mut self, kind: MetadataBlockKind) {
@@ -212,6 +212,8 @@ impl<'a> Renderer<'a> {
         for raw in content.lines() {
             let body = raw.trim_start();
             if body.is_empty() {
+                // Not push_empty_line(), which would collapse runs of them
+                self.lines.push(Line::empty());
                 continue;
             }
 
@@ -223,11 +225,11 @@ impl<'a> Renderer<'a> {
             let entry = match kind {
                 MetadataBlockKind::YamlStyle => {
                     // What follows a list marker may still be a `key: value` pair
-                    let (rest, top_level) = match body.strip_prefix("- ") {
+                    let (rest, top_level) = match strip_yaml_list_marker(body) {
                         Some(item) => {
                             let rest = item.trim_start();
                             let padding = &item[..item.len() - rest.len()];
-                            self.push_span(&format!("• {}", padding), bullet_style.clone());
+                            self.push_span(&format!("•{}", padding), bullet_style.clone());
                             (rest, false)
                         }
                         None => (body, indent.is_empty()),
@@ -245,6 +247,8 @@ impl<'a> Renderer<'a> {
                         self.push_span(value, value_style.clone());
                     }
                 }
+                // Nothing follows the marker of an empty list element
+                Err("") => {}
                 Err(text) => self.push_span(text, value_style.clone()),
             }
 
@@ -1490,6 +1494,14 @@ fn quoted_len(text: &str) -> Option<usize> {
     None
 }
 
+/// What follows the `-` of a YAML list element, leading whitespace included.
+/// As in YAML, the dash only counts when whitespace or the end of the line
+/// follows it, so `-5` and `--flag` are plain values.
+fn strip_yaml_list_marker(text: &str) -> Option<&str> {
+    text.strip_prefix('-')
+        .filter(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+}
+
 /// Splits a YAML `key: value` line into key, separator and value, which
 /// concatenate back to `text`. The value keeps its leading whitespace.
 ///
@@ -1794,6 +1806,39 @@ pub fn render(
     render_with(input, width, theme, line_numbers, &res)
 }
 
+/// Processes the frontmatter `input` opens with, if any, and returns the offset
+/// the document body starts at.
+///
+/// pulldown-cmark accepts metadata blocks anywhere in a document, which would
+/// swallow the text between two `---` rules or slide separators. So its
+/// metadata options are enabled only here, and only for a block at offset 0.
+fn process_frontmatter(renderer: &mut Renderer, input: &str, mut options: Options) -> usize {
+    if !input.starts_with("---") && !input.starts_with("+++") {
+        return 0;
+    }
+    options.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    options.insert(Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS);
+
+    let mut events = Parser::new_ext(input, options)
+        .into_offset_iter()
+        .peekable();
+    if !matches!(
+        events.peek(),
+        Some((Event::Start(Tag::MetadataBlock(_)), range)) if range.start == 0
+    ) {
+        return 0;
+    }
+
+    for (event, range) in events {
+        let end = matches!(event, Event::End(TagEnd::MetadataBlock(_))).then_some(range.end);
+        renderer.process(event, range);
+        if let Some(end) = end {
+            return end;
+        }
+    }
+    input.len()
+}
+
 pub fn render_with(
     input: &str,
     width: usize,
@@ -1815,13 +1860,14 @@ pub fn render_with(
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_MATH);
-    options.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
-    options.insert(Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS);
 
-    let parser = Parser::new_ext(input, options);
+    let body_start = process_frontmatter(&mut renderer, input, options);
+
+    let parser = Parser::new_ext(&input[body_start..], options);
 
     for (event, range) in parser.into_offset_iter() {
-        renderer.process(event, range);
+        // The renderer indexes into the whole source
+        renderer.process(event, range.start + body_start..range.end + body_start);
     }
 
     renderer.flush_line();
@@ -2003,6 +2049,80 @@ mod tests {
             .count();
         assert_eq!(breaks, 2);
         assert!(lines.iter().any(|l| line_text(l) == "One"));
+    }
+
+    #[test]
+    fn rules_after_the_first_line_are_not_frontmatter() {
+        let count_breaks = |input: &str| {
+            let (lines, _) = render_test(input);
+            assert!(
+                !lines.iter().any(|l| line_text(l).contains("##")),
+                "{input:?}"
+            );
+            lines
+                .iter()
+                .filter(|l| matches!(l.meta, LineMeta::SlideBreak))
+                .count()
+        };
+        let deck = "# One\n\n---\n## Two\n- point\n---\n## Three\n";
+        assert_eq!(count_breaks(deck), 2);
+        // Also when the deck itself has frontmatter
+        assert_eq!(count_breaks(&format!("---\ntitle: x\n---\n{deck}")), 2);
+        assert_eq!(count_breaks("---\na: 1\n---\n\n---\n## Two\n\n---\n"), 2);
+        // A blank first line already makes it a rule
+        assert_eq!(count_breaks("\n---\n## One\n\n---\n"), 2);
+        assert_eq!(count_breaks("Intro\n\n+++\na = 1\n+++\n"), 0);
+    }
+
+    #[test]
+    fn body_after_frontmatter_matches_body_alone() {
+        // Task checkboxes look their source position up in the whole document
+        let body = "# Title\n\n- [ ] todo\n- [x] done\n\n[a][r] é\n\n[r]: https://x.io\n";
+        let (alone, _) = render_test(body);
+        for front in [
+            "---\ntitle: é\n---\n",
+            "---\r\ntitle: x\r\n---  \r\n",
+            "+++\na = 1\n+++\n",
+        ] {
+            let source = format!("{front}{body}");
+            let (lines, _) = render_test(&source);
+            let tail = &lines[lines.len() - alone.len()..];
+            for (line, expected) in tail.iter().zip(&alone) {
+                assert_eq!(line_text(line), line_text(expected));
+            }
+            let brackets: Vec<&str> = lines
+                .iter()
+                .filter_map(|l| match l.meta {
+                    LineMeta::TaskItem { bracket_offset, .. } => {
+                        Some(&source[bracket_offset..bracket_offset + 3])
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(brackets, ["[ ]", "[x]"]);
+        }
+    }
+
+    #[test]
+    fn yaml_frontmatter_keeps_blank_lines() {
+        let (lines, _) = render_test("---\na: |\n  x\n\n\n  y\nb: 2\n---\n\nBody");
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(
+            texts[..8],
+            ["a: |", "  x", "", "", "  y", "b: 2", "", "Body"]
+        );
+    }
+
+    #[test]
+    fn yaml_frontmatter_recognizes_every_list_marker() {
+        let (lines, _) = render_test("---\n-\tx\n-\n  name: y\n- \n-5\n--flag\n---\n\nBody");
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(texts[..6], ["•\tx", "•", "  name: y", "• ", "-5", "--flag"]);
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.spans.iter().all(|s| !s.text.is_empty()))
+        );
     }
 
     // ── Headings ────────────────────────────────────────────────────────────
