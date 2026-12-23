@@ -12,8 +12,7 @@ use crossterm::{
     execute, queue,
     style::{Attribute, Color, Print, SetAttribute, SetBackgroundColor, SetForegroundColor},
     terminal::{
-        BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
-        disable_raw_mode, enable_raw_mode, size,
+        EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size,
     },
 };
 
@@ -21,6 +20,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::file_picker::{FilePickerState, listed_path, openable_path, sanitize_for_terminal};
 use crate::markdown::SyntectRes;
+use crate::screen::Screen;
 use crate::style::{DocumentInfo, Line, LineMeta, Style, StyledSpan, wrap_lines};
 use crate::theme::Theme;
 
@@ -68,7 +68,13 @@ pub fn run(opts: ViewerOptions) -> io::Result<()> {
         }
 
         if state.dirty {
-            render_frame(&mut stdout, &mut state)?;
+            let mut prelude = Vec::new();
+            clear_image_placements(&mut prelude, &mut state)?;
+            let mut frame = Vec::new();
+            render_frame(&mut frame, &mut state)?;
+            state
+                .screen
+                .present(&mut stdout, &prelude, &frame, state.cols, state.rows)?;
             state.dirty = false;
         }
 
@@ -476,6 +482,13 @@ struct ViewerState {
     // Whether the display needs to be redrawn
     dirty: bool,
 
+    // What the terminal shows, so that a redraw only writes what changed
+    screen: Screen,
+
+    // Whether the last frame placed images, which text does not overwrite on
+    // terminals with the Kitty protocol
+    images_on_screen: bool,
+
     // Whether mouse capture is currently enabled
     mouse_captured: bool,
 
@@ -589,6 +602,8 @@ impl ViewerState {
             pending_image_urls: std::collections::VecDeque::new(),
             fast_scrolling: false,
             dirty: true,
+            screen: Screen::default(),
+            images_on_screen: false,
             mouse_captured: true,
             cursor_on_clickable: false,
             selection: None,
@@ -1529,6 +1544,12 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
             if ke.code == KeyCode::Char('c') && ke.modifiers.contains(KeyModifiers::CONTROL) {
                 return true;
             }
+            // Repaint from scratch, in case another program wrote to the terminal
+            if ke.code == KeyCode::Char('l') && ke.modifiers.contains(KeyModifiers::CONTROL) {
+                state.screen.invalidate();
+                state.dirty = true;
+                return false;
+            }
             if is_help_toggle(
                 ke.code,
                 ke.modifiers,
@@ -1894,6 +1915,9 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
         Event::Resize(c, r) => {
             state.cols = c;
             state.rows = r;
+            // The terminal may have moved or cut its contents, even if several
+            // resizes in a row end at the size of the last frame.
+            state.screen.invalidate();
             state.image_cache.update_cell_aspect();
             state.rebuild();
         }
@@ -2600,7 +2624,10 @@ fn heading_to_slug(text: &str) -> String {
 /// Open a URL externally, navigate to an anchor heading, open a local file, or block unsupported schemes.
 fn dispatch_link(state: &mut ViewerState, url: &str) {
     if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
-        match open::that(url) {
+        let opened = open::that(url);
+        // The opener may have written to the terminal
+        state.screen.invalidate();
+        match opened {
             Ok(_) => state.set_toast(format!("Opened: {}", url)),
             Err(e) => state.set_toast(format!("Failed to open: {}", e)),
         }
@@ -3138,30 +3165,40 @@ fn copy_to_clipboard(text: &str) -> io::Result<()> {
 
 // ── Rendering ───────────────────────────────────────────────────────────────
 
-fn render_frame(stdout: &mut io::Stdout, state: &mut ViewerState) -> io::Result<()> {
+/// Deletes the images of the last frame on terminals with the Kitty protocol.
+/// Kept out of the frame, which can't be diffed if it has image escapes.
+fn clear_image_placements(out: &mut impl Write, state: &mut ViewerState) -> io::Result<()> {
+    if std::mem::take(&mut state.images_on_screen) {
+        match state.image_cache.protocol() {
+            crate::image::ImageProtocol::Kitty => crate::image::kitty_delete_all(out)?,
+            crate::image::ImageProtocol::KittyUnicode => {
+                crate::image::kitty_unicode_delete_all(out)?;
+                state.image_cache.reset_kitty_unicode_placements();
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Draws the complete screen. The result goes through `Screen::present`, which
+/// leaves out what is already on the terminal.
+fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<()> {
     let width = state.cols as usize;
     let viewport = state.viewport();
     let content_width = width.saturating_sub(4);
     let theme = &state.theme;
 
-    // Synchronized output: batch all writes so the terminal renders them atomically,
-    // preventing flicker when clearing image areas and re-rendering images on top.
-    queue!(stdout, BeginSynchronizedUpdate)?;
-
-    // Clear stale Kitty image placements before redrawing, then upload any
-    // pending images (transmitted once, placed cheaply per-frame).
+    // Upload any pending images (transmitted once, placed cheaply per-frame).
     // Skip image rendering entirely when an overlay is visible so
     // images don't bleed through the overlay.
     let suppress_images = !matches!(state.mode, ViewMode::Normal | ViewMode::Search);
     if !suppress_images {
         match state.image_cache.protocol() {
             crate::image::ImageProtocol::Kitty => {
-                crate::image::kitty_delete_all(stdout)?;
                 state.image_cache.transmit_pending_kitty(stdout)?;
             }
             crate::image::ImageProtocol::KittyUnicode => {
-                crate::image::kitty_unicode_delete_all(stdout)?;
-                state.image_cache.reset_kitty_unicode_placements();
                 state.image_cache.transmit_pending_kitty_unicode(stdout)?;
             }
             _ => {}
@@ -3250,6 +3287,7 @@ fn render_frame(stdout: &mut io::Stdout, state: &mut ViewerState) -> io::Result<
                     content_width,
                     theme.bg,
                 )?;
+                state.images_on_screen |= drew_inline_image;
             }
 
             // Render placeholder for images not yet ready (loading or pre-rendering)
@@ -3493,11 +3531,10 @@ fn render_frame(stdout: &mut io::Stdout, state: &mut ViewerState) -> io::Result<
         render_toast_overlay(stdout, state)?;
     }
 
-    queue!(stdout, EndSynchronizedUpdate)?;
-    stdout.flush()
+    Ok(())
 }
 
-fn render_status_bar(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result<()> {
+fn render_status_bar(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let width = state.cols as usize;
     let viewport = state.viewport();
     let theme = &state.theme;
@@ -3774,7 +3811,7 @@ fn render_status_bar(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result
 
 // ── Overlay rendering ───────────────────────────────────────────────────────
 
-fn render_toast_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result<()> {
+fn render_toast_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let Some((msg, _)) = state.toast.as_ref() else {
         return Ok(());
     };
@@ -3834,7 +3871,7 @@ fn render_toast_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> io::Res
     Ok(())
 }
 
-fn render_toc_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result<()> {
+fn render_toc_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let theme = &state.theme;
     let entries = &state.toc_entries;
     let width = state.cols as usize;
@@ -3991,7 +4028,7 @@ fn render_toc_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> io::Resul
     Ok(())
 }
 
-fn render_link_picker_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result<()> {
+fn render_link_picker_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let theme = &state.theme;
     let entries = &state.link_entries;
     let width = state.cols as usize;
@@ -4141,7 +4178,7 @@ fn render_link_picker_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> i
     Ok(())
 }
 
-fn render_fuzzy_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result<()> {
+fn render_fuzzy_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let theme = &state.theme;
     let width = state.cols as usize;
     let viewport = state.viewport();
@@ -4404,6 +4441,7 @@ pub(crate) fn help_sections() -> &'static [HelpSection] {
                 ("t", "Toggle dark / light theme"),
                 ("l", "Toggle line numbers"),
                 ("m", "Toggle mouse capture (native select)"),
+                ("Ctrl+l", "Redraw the screen"),
             ],
         },
         HelpSection {
@@ -4449,7 +4487,7 @@ pub(crate) fn help_box_dimensions(
     (key_col, desc_col, box_w, box_h, visible_rows)
 }
 
-fn render_help_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result<()> {
+fn render_help_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let theme = &state.theme;
     let width = state.cols as usize;
     let viewport = state.viewport();
@@ -4712,7 +4750,7 @@ fn apply_search_highlights(
 }
 
 fn write_span(
-    stdout: &mut io::Stdout,
+    stdout: &mut impl Write,
     span: &StyledSpan,
     restore_bg: Option<Color>,
 ) -> io::Result<()> {
@@ -6596,5 +6634,86 @@ mod tests {
         assert_eq!(state.current_file_idx, Some(1));
         key(&mut state, KeyCode::Tab);
         assert_eq!(state.current_file_idx, Some(0));
+    }
+
+    // ── Frames and the cell diff ──────────────────────────────────────────
+
+    const FRAME_DOC: &str = "# Title\n\n**bold** *it* ~~no~~ `code` [link](http://x) \u{1f469}\u{200d}\u{1f4bb}\n\n\
+        > quote\n\n- [x] done\n\n| a | b |\n|---|---|\n| 1 | \u{65e5} |\n\n\
+        ```rust\nfn main() {}\n```\n\n## Next\n\n![alt](img.png)\n";
+
+    fn frame(state: &mut ViewerState) -> Vec<u8> {
+        let mut frame = Vec::new();
+        render_frame(&mut frame, state).unwrap();
+        frame
+    }
+
+    /// An escape sequence that `Screen` doesn't know turns every redraw into a
+    /// full repaint, which flickers but looks right otherwise.
+    #[test]
+    fn frames_without_images_can_be_diffed_in_every_mode() {
+        use crate::image::ImageProtocol;
+        for protocol in [
+            ImageProtocol::HalfBlock,
+            ImageProtocol::Kitty,
+            ImageProtocol::KittyUnicode,
+        ] {
+            for &mode in ALL_MODES {
+                let mut state = make_state(&[], FRAME_DOC, None);
+                state.image_cache.set_protocol(protocol);
+                let opener = match mode {
+                    ViewMode::Normal => None,
+                    ViewMode::Search => Some('/'),
+                    ViewMode::Toc => Some('o'),
+                    ViewMode::LinkPicker => Some('f'),
+                    ViewMode::FuzzyHeading => Some(':'),
+                    ViewMode::FilePicker => Some('p'),
+                    ViewMode::Help => Some('?'),
+                };
+                if let Some(c) = opener {
+                    key(&mut state, KeyCode::Char(c));
+                }
+                assert_eq!(state.mode, mode);
+                state.set_toast("toast");
+                let frame = frame(&mut state);
+                assert!(
+                    crate::screen::can_diff(&frame, 80, 24),
+                    "{protocol:?} {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_placements_are_deleted_once_after_a_frame_with_images() {
+        let mut state = make_state(&[], "text", None);
+        state
+            .image_cache
+            .set_protocol(crate::image::ImageProtocol::Kitty);
+        state.images_on_screen = true;
+        // Also when an overlay opens on top of the images
+        state.set_mode(ViewMode::Help);
+        let mut clear = || {
+            let mut out = Vec::new();
+            clear_image_placements(&mut out, &mut state).unwrap();
+            out
+        };
+        assert_eq!(clear(), b"\x1b_Ga=d,d=a\x1b\\");
+        assert_eq!(clear(), b"");
+    }
+
+    #[test]
+    fn resize_to_the_same_size_repaints() {
+        let mut state = make_state(&[], "text", None);
+        let present = |state: &mut ViewerState| {
+            let frame = frame(state);
+            let mut out = Vec::new();
+            state.screen.present(&mut out, b"", &frame, 80, 24).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(present(&mut state).contains("text"));
+        assert_eq!(present(&mut state), "");
+        handle_event(&mut state, Event::Resize(80, 24));
+        assert!(present(&mut state).contains("text"));
     }
 }

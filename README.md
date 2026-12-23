@@ -113,6 +113,7 @@ mdterm README.md | less -R
 | `c` | Copy nearest code block to clipboard |
 | `m` | Toggle mouse capture (hand the mouse back to the terminal) |
 | `Tab` / `Shift+Tab` | Switch between files |
+| `Ctrl+L` | Redraw the screen |
 | `h` / `?` / `F1` | Help screen |
 | `q` / `Ctrl+C` | Quit |
 
