@@ -123,6 +123,7 @@ fn shift_right(frame: &[u8], left: u16) -> Vec<u8> {
             out.extend_from_slice(format!("\x1b[{row};{col}H").as_bytes());
             rest = &seq[len..];
         } else {
+            debug_assert!(!moves_cursor(seq), "can't shift a cursor movement");
             out.push(b'\x1b');
             rest = &seq[1..];
         }
@@ -140,6 +141,13 @@ fn parse_move(seq: &[u8]) -> Option<(usize, usize, usize)> {
     }
     let (row, col) = std::str::from_utf8(&csi[..end]).ok()?.split_once(';')?;
     Some((row.parse().ok()?, col.parse().ok()?, end + 3))
+}
+
+/// Whether `seq` starts with a CSI sequence that moves the cursor.
+fn moves_cursor(seq: &[u8]) -> bool {
+    seq.strip_prefix(b"\x1b[")
+        .and_then(|csi| csi.iter().find(|b| (0x40..=0x7e).contains(*b)))
+        .is_some_and(|b| matches!(b, b'A'..=b'I' | b'Z' | b'`' | b'a' | b'd'..=b'f' | b'u'))
 }
 
 // ── Cells ───────────────────────────────────────────────────────────────────
@@ -645,6 +653,26 @@ mod tests {
             "{out:?}"
         );
         assert!(!out.contains("\x1b[K"), "{out:?}");
+    }
+
+    #[test]
+    fn shifting_changes_only_cursor_positions() {
+        let shift = |s: &str| String::from_utf8(shift_right(s.as_bytes(), 5)).unwrap();
+        assert_eq!(shift("a\x1b[2;3Hb\x1b[12;1H"), "a\x1b[2;8Hb\x1b[12;6H");
+        for same in [
+            "",
+            "3;4H",
+            "\x1b[1;38;5;4mx\x1b[0m\x1b[K",
+            "\x1b]8;;http://x/[1;1H\x1b\\x\x1b]8;;\x1b\\",
+            // In a tmux passthrough, escapes are doubled.
+            "\x1bPtmux;\x1b\x1b_Ga=d,d=a\x1b\x1b\\\x1b\\",
+            // Cut off
+            "x\x1b",
+            "x\x1b[",
+            "x\x1b[1;2",
+        ] {
+            assert_eq!(shift(same), same);
+        }
     }
 
     #[test]

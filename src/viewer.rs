@@ -7240,6 +7240,10 @@ mod tests {
         handle_event(&mut state, mouse_down(12, 59));
         assert!(state.scrollbar_drag.is_none());
         handle_event(&mut state, mouse_up(12, 59));
+        // Right of the frame
+        handle_event(&mut state, mouse_down(12, 80));
+        assert!(state.scrollbar_drag.is_none());
+        handle_event(&mut state, mouse_up(12, 80));
         handle_event(&mut state, mouse_down(12, 79));
         assert!(state.scrollbar_drag.is_some());
         assert!(state.offset > 0);
