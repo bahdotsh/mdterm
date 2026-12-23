@@ -141,7 +141,9 @@ impl LabelSet {
 
     /// The text and background colors of a label.
     pub fn colors(&self, label: u8, theme: &Theme) -> (Color, Color) {
-        let bg = match self.labels.get(usize::from(label)).map(|label| label.paint) {
+        let paint = self.labels.get(usize::from(label)).map(|label| label.paint);
+        debug_assert!(paint.is_some(), "label {label} is from another set");
+        let bg = match paint {
             // The text color of the theme only suits the backgrounds of the theme
             Some(Paint::Fixed(color)) => return (readable_on(color), color),
             Some(Paint::Kind(Kind::Todo)) | None => theme.label_todo_bg,
