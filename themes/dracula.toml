@@ -26,6 +26,7 @@ code_label = "6272a4"
 inline_code_fg = "ffb86c"
 inline_code_bg = "44475a"
 inline_code_tick = "6272a4"
+highlight_bg = "34684b"
 
 # Blockquote & Links
 blockquote_bar = "bd93f9"

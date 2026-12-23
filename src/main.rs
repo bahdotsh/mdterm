@@ -2,6 +2,7 @@ mod config;
 mod diagram;
 mod export;
 mod file_picker;
+mod highlight;
 mod image;
 mod json;
 mod markdown;

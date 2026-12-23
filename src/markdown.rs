@@ -9,6 +9,7 @@ use syntect::util::LinesWithEndings;
 use unicode_width::UnicodeWidthStr;
 
 use crate::diagram;
+use crate::highlight::{self, Marker};
 use crate::style::{
     BLOCKQUOTE_PREFIX, BLOCKQUOTE_PREFIX_TRIMMED, CodeBlockContent, DocumentInfo, Line, LineMeta,
     Style, StyledSpan,
@@ -26,6 +27,10 @@ struct Renderer<'a> {
     bold: bool,
     italic: bool,
     strikethrough: bool,
+    /// Number of `==highlight==` spans we are inside of; they can nest
+    highlight_depth: usize,
+    /// Highlight delimiters not reached yet, in source order
+    highlight_markers: std::iter::Peekable<std::vec::IntoIter<Marker>>,
 
     // Block state
     heading_level: Option<HeadingLevel>,
@@ -100,6 +105,8 @@ impl<'a> Renderer<'a> {
             bold: false,
             italic: false,
             strikethrough: false,
+            highlight_depth: 0,
+            highlight_markers: Vec::new().into_iter().peekable(),
             heading_level: None,
             heading_text: String::new(),
             in_blockquote: false,
@@ -179,8 +186,13 @@ impl<'a> Renderer<'a> {
         if self.in_blockquote {
             style.italic = true;
         }
+        style.bg = self.highlight_bg();
 
         style
+    }
+
+    fn highlight_bg(&self) -> Option<Color> {
+        (self.highlight_depth > 0).then_some(self.theme.highlight_bg)
     }
 
     /// Renders a frontmatter block, one source line per output line.
@@ -838,6 +850,67 @@ impl<'a> Renderer<'a> {
         self.lines.push(make_rule("╰", "┴", "╯", &col_widths));
     }
 
+    /// Renders a text event, turning the highlight delimiters in it into style.
+    fn process_text(&mut self, text: &str, source_range: std::ops::Range<usize>) {
+        let mut rest = text;
+        let mut pos = source_range.start;
+        while let Some(marker) = self
+            .highlight_markers
+            .next_if(|m| m.offset < source_range.end)
+        {
+            // Text that contains a marker is identical to its source
+            let (before, after) = rest.split_at(marker.offset - pos);
+            self.push_text(before);
+            if marker.opens {
+                self.highlight_depth += 1;
+            } else {
+                self.highlight_depth -= 1;
+            }
+            rest = &after[marker.end() - marker.offset..];
+            pos = marker.end();
+        }
+        self.push_text(rest);
+    }
+
+    fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.in_metadata {
+            self.metadata_content.push_str(text);
+        } else if self.in_image {
+            self.image_alt.push_str(text);
+        } else if self.in_table {
+            let mut style = self.current_style();
+            if self.in_link {
+                style.fg = Some(self.theme.link);
+                style.underline = true;
+                style.link_url = Some(self.link_url.clone());
+            }
+            self.table_cell_spans.push(StyledSpan {
+                text: text.to_string(),
+                style,
+            });
+        } else if self.in_code_block {
+            self.code_block_content.push_str(text);
+        } else if self.in_link {
+            let mut style = self.current_style();
+            style.fg = Some(self.theme.link);
+            style.underline = true;
+            style.link_url = Some(self.link_url.clone());
+            self.push_span(text, style);
+            if self.heading_level.is_some() {
+                self.heading_text.push_str(text);
+            }
+        } else {
+            if self.heading_level.is_some() {
+                self.heading_text.push_str(text);
+            }
+            let style = self.current_style();
+            self.push_span(text, style);
+        }
+    }
+
     fn process(&mut self, event: Event, source_range: std::ops::Range<usize>) {
         match event {
             Event::Start(Tag::Paragraph) => {}
@@ -1160,54 +1233,21 @@ impl<'a> Renderer<'a> {
                     .push(std::mem::take(&mut self.table_cell_spans));
             }
 
-            Event::Text(text) => {
-                if self.in_metadata {
-                    self.metadata_content.push_str(&text);
-                } else if self.in_image {
-                    self.image_alt.push_str(&text);
-                } else if self.in_table {
-                    let mut style = self.current_style();
-                    if self.in_link {
-                        style.fg = Some(self.theme.link);
-                        style.underline = true;
-                        style.link_url = Some(self.link_url.clone());
-                    }
-                    self.table_cell_spans.push(StyledSpan {
-                        text: text.to_string(),
-                        style,
-                    });
-                } else if self.in_code_block {
-                    self.code_block_content.push_str(&text);
-                } else if self.in_link {
-                    let mut style = self.current_style();
-                    style.fg = Some(self.theme.link);
-                    style.underline = true;
-                    style.link_url = Some(self.link_url.clone());
-                    self.push_span(&text, style);
-                    if self.heading_level.is_some() {
-                        self.heading_text.push_str(&text);
-                    }
-                } else {
-                    if self.heading_level.is_some() {
-                        self.heading_text.push_str(&text);
-                    }
-                    let style = self.current_style();
-                    self.push_span(&text, style);
-                }
-            }
+            Event::Text(text) => self.process_text(&text, source_range),
 
             Event::Code(code) => {
                 if self.heading_level.is_some() {
                     self.heading_text.push_str(&code);
                 }
+                let code_bg = self.highlight_bg().unwrap_or(self.theme.inline_code_bg);
                 let tick_style = Style {
                     fg: Some(self.theme.inline_code_tick),
-                    bg: Some(self.theme.inline_code_bg),
+                    bg: Some(code_bg),
                     ..Default::default()
                 };
                 let code_style = Style {
                     fg: Some(self.theme.inline_code_fg),
-                    bg: Some(self.theme.inline_code_bg),
+                    bg: Some(code_bg),
                     ..Default::default()
                 };
                 if self.in_table {
@@ -1292,6 +1332,7 @@ impl<'a> Renderer<'a> {
                     &rendered,
                     Style {
                         fg: Some(self.theme.math_fg),
+                        bg: self.highlight_bg(),
                         ..Default::default()
                     },
                 );
@@ -1870,11 +1911,18 @@ pub fn render_with(
 
     let body_start = process_frontmatter(&mut renderer, input, options);
 
-    let parser = Parser::new_ext(&input[body_start..], options);
+    // The renderer indexes into the whole source
+    let events: Vec<_> = Parser::new_ext(&input[body_start..], options)
+        .into_offset_iter()
+        .map(|(event, range)| (event, range.start + body_start..range.end + body_start))
+        .collect();
 
-    for (event, range) in parser.into_offset_iter() {
-        // The renderer indexes into the whole source
-        renderer.process(event, range.start + body_start..range.end + body_start);
+    renderer.highlight_markers = highlight::find_markers(input, &events)
+        .into_iter()
+        .peekable();
+
+    for (event, range) in events {
+        renderer.process(event, range);
     }
 
     renderer.flush_line();
@@ -1899,6 +1947,95 @@ mod tests {
 
     fn line_text(line: &Line) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    // ── Highlight ───────────────────────────────────────────────────────────
+
+    /// Renders `input` and returns its visible text, with highlighted parts
+    /// in square brackets.
+    fn highlighted(input: &str) -> String {
+        let theme = Theme::dark();
+        let (lines, _) = render(input, 80, &theme, false);
+        let mut out = String::new();
+        let mut on = false;
+        for line in &lines {
+            for span in &line.spans {
+                let highlight = span.style.bg == Some(theme.highlight_bg);
+                if highlight != on {
+                    out.push(if highlight { '[' } else { ']' });
+                    on = highlight;
+                }
+                out.push_str(&span.text);
+            }
+        }
+        if on {
+            out.push(']');
+        }
+        out.trim().to_string()
+    }
+
+    #[test]
+    fn highlight_replaces_delimiters_with_background() {
+        for (input, expected) in [
+            ("a ==b c== d", "a [b c] d"),
+            ("==a== and ==b==", "[a] and [b]"),
+            ("==a\nb==", "[a b]"),
+            ("(==a==).", "([a])."),
+            ("これは==重要==です", "これは[重要]です"),
+            // Across and inside other inline elements
+            ("==a **b** c==", "[a b c]"),
+            ("**a ==b== c**", "a [b] c"),
+            ("==**a**==", "[a]"),
+            ("==[a](u) `b` $c$==", "[a `b` c]"),
+            ("==a **==b==** c== d", "[a b c] d"),
+            // In other blocks
+            ("> ==a==", "┃ [a]"),
+            ("- ==a==\n- b", "• [a]  • b"),
+            ("---\nk: ==v==\n---\n\n==a==", "k: ==v==[a]"),
+        ] {
+            assert_eq!(highlighted(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn unmatched_or_literal_equal_signs_are_kept() {
+        for input in [
+            "a == b == c",
+            "a==b and c==d",
+            "x==1.0 y==2.0",
+            "==a",
+            "a==",
+            "== a ==",
+            "===a===",
+            "====",
+            "`==a==`",
+            "<https://e.com/?==a==>",
+        ] {
+            let expected = input.trim_matches(['<', '>']);
+            assert_eq!(highlighted(input), expected, "{input:?}");
+        }
+        assert_eq!(highlighted(r"\==a=="), "==a==");
+        assert_eq!(highlighted("&equals;=a=="), "==a==");
+        assert_eq!(highlighted("**==a** b=="), "==a b==");
+        assert_eq!(highlighted("==a\n\nb=="), "==ab==");
+        assert_eq!(highlighted("- ==a\n- b=="), "• ==a  • b==");
+        assert!(!highlighted("```\n==a==\n```").contains('['));
+    }
+
+    #[test]
+    fn highlight_in_heading_is_not_part_of_its_text() {
+        let (lines, _) = render_test("## a ==b==");
+        assert!(
+            lines
+                .iter()
+                .any(|l| matches!(&l.meta, LineMeta::Heading { text, .. } if text == "a b"))
+        );
+    }
+
+    #[test]
+    fn highlight_works_in_tables() {
+        let text = highlighted("| ==a== | b |\n|---|---|\n| c | ==d e== |");
+        assert!(text.contains("[a]") && text.contains("[d e]"), "{text}");
     }
 
     // ── Frontmatter ─────────────────────────────────────────────────────────

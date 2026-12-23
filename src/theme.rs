@@ -34,6 +34,9 @@ pub struct Theme {
     pub inline_code_bg: Color,
     pub inline_code_tick: Color,
 
+    // ==Highlighted== text
+    pub highlight_bg: Color,
+
     // Blockquote
     pub blockquote_bar: Color,
 
@@ -146,6 +149,7 @@ color_fields!(
     inline_code_fg,
     inline_code_bg,
     inline_code_tick,
+    highlight_bg,
     blockquote_bar,
     link,
     link_url,
@@ -305,6 +309,12 @@ impl Theme {
                 r: 68,
                 g: 71,
                 b: 90,
+            },
+
+            highlight_bg: Color::Rgb {
+                r: 45,
+                g: 85,
+                b: 60,
             },
 
             blockquote_bar: Color::Rgb {
@@ -600,6 +610,12 @@ impl Theme {
                 r: 172,
                 g: 176,
                 b: 190,
+            },
+
+            highlight_bg: Color::Rgb {
+                r: 200,
+                g: 235,
+                b: 195,
             },
 
             blockquote_bar: Color::Rgb {
