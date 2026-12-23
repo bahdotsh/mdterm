@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use pulldown_cmark::{Event, LinkType, Tag};
 
-const DELIMITER: &str = "==";
+pub const DELIMITER: &str = "==";
 
 /// One side of a matched pair of `==` delimiters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,6 +29,7 @@ impl Marker {
 /// The delimiters follow the rules of `_` rather than `*`: they don't work
 /// inside a word, so `a==b and c==d` keeps its operators. Only ASCII counts as
 /// a word here, as languages such as Chinese don't put spaces around one.
+/// Operators spaced on the outside only, as in `a ==b && c== d`, do match.
 pub fn find_markers(source: &str, events: &[(Event, Range<usize>)]) -> Vec<Marker> {
     let mut markers = Vec::new();
     // The unmatched opening delimiter of every element we are inside of

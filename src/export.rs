@@ -7,6 +7,10 @@ use crate::style::{LineMeta, wrap_lines};
 use crate::theme::Theme;
 
 pub fn to_html(content: &str, width: usize, theme: &Theme, filename: &str) {
+    write_html(&mut io::stdout(), content, width, theme, filename);
+}
+
+fn write_html(out: &mut impl Write, content: &str, width: usize, theme: &Theme, filename: &str) {
     let (lines, _) = if filename.ends_with(".json") {
         match crate::json::render(content, width, theme) {
             Ok(result) => result,
@@ -17,7 +21,6 @@ pub fn to_html(content: &str, width: usize, theme: &Theme, filename: &str) {
     };
     let wrapped = wrap_lines(&lines, width);
 
-    let mut out = io::stdout();
     let _ = writeln!(out, "<!DOCTYPE html>");
     let _ = writeln!(out, "<html><head>");
     let _ = writeln!(out, "<meta charset='utf-8'>");
@@ -200,6 +203,17 @@ fn is_safe_img_src(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlight_is_exported_as_background() {
+        let theme = Theme::light();
+        let mut out = Vec::new();
+        write_html(&mut out, "a ==b== c", 80, &theme, "a.md");
+        let html = String::from_utf8(out).unwrap();
+        let background = format!("background:{}", color_css(theme.highlight_bg));
+        assert_eq!(html.matches(&background).count(), 1, "{html}");
+        assert!(!html.contains("=="), "{html}");
+    }
 
     // ── is_safe_url ─────────────────────────────────────────────────────
 

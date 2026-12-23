@@ -859,14 +859,24 @@ impl<'a> Renderer<'a> {
             .next_if(|m| m.offset < source_range.end)
         {
             // Text that contains a marker is identical to its source
-            let (before, after) = rest.split_at(marker.offset - pos);
+            let split = marker
+                .offset
+                .checked_sub(pos)
+                .and_then(|at| rest.split_at_checked(at))
+                .and_then(|(before, after)| {
+                    Some((before, after.strip_prefix(highlight::DELIMITER)?))
+                });
+            let Some((before, after)) = split else {
+                debug_assert!(false, "{marker:?} is not in the text at {source_range:?}");
+                continue;
+            };
             self.push_text(before);
             if marker.opens {
                 self.highlight_depth += 1;
             } else {
-                self.highlight_depth -= 1;
+                self.highlight_depth = self.highlight_depth.saturating_sub(1);
             }
-            rest = &after[marker.end() - marker.offset..];
+            rest = after;
             pos = marker.end();
         }
         self.push_text(rest);
@@ -1982,6 +1992,9 @@ mod tests {
             ("==a\nb==", "[a b]"),
             ("(==a==).", "([a])."),
             ("これは==重要==です", "これは[重要]です"),
+            (r"\\==a==", r"\[a]"),
+            // Not told apart from operators that are spaced like delimiters
+            ("if a ==b && c== d", "if a [b && c] d"),
             // Across and inside other inline elements
             ("==a **b** c==", "[a b c]"),
             ("**a ==b== c**", "a [b] c"),

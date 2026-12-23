@@ -874,6 +874,13 @@ mod tests {
     }
 
     #[test]
+    fn highlight_bg_can_be_overridden() {
+        let (theme, warnings) = Theme::dark().with_overrides("highlight_bg = \"ff0000\"");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(theme.highlight_bg, RED);
+    }
+
+    #[test]
     fn bad_entries_warn_and_keep_the_rest() {
         let base = Theme::dark();
         let (theme, warnings) = Theme::dark().with_overrides(
