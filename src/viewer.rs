@@ -4449,6 +4449,15 @@ pub(crate) fn help_sections() -> &'static [HelpSection] {
                 ("Ctrl+c", "Quit"),
             ],
         },
+        HelpSection {
+            title: "About mdterm",
+            entries: &[
+                ("Version", env!("CARGO_PKG_VERSION")),
+                ("Project", env!("CARGO_PKG_REPOSITORY")),
+                ("Issues", concat!(env!("CARGO_PKG_REPOSITORY"), "/issues")),
+                ("License", env!("CARGO_PKG_LICENSE")),
+            ],
+        },
     ];
     SECTIONS
 }

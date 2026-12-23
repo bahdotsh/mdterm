@@ -22,7 +22,11 @@ use clap::Parser;
 #[command(
     name = "mdterm",
     version,
-    about = "Terminal Markdown viewer with style"
+    about = "Terminal Markdown viewer with style",
+    after_help = concat!(
+        "Project: ", env!("CARGO_PKG_REPOSITORY"), "\n",
+        "Issues:  ", env!("CARGO_PKG_REPOSITORY"), "/issues",
+    )
 )]
 struct Cli {
     /// Markdown file(s) to view, or a directory to pick from
