@@ -21,7 +21,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::file_picker::{FilePickerState, listed_path, openable_path, sanitize_for_terminal};
 use crate::keymap::{Action, Context, KeyMap};
 use crate::markdown::SyntectRes;
-use crate::screen::Screen;
+use crate::screen::{Area, Screen};
 use crate::style::{DocumentInfo, Line, LineMeta, Style, StyledSpan, wrap_lines};
 use crate::theme::Theme;
 
@@ -38,6 +38,8 @@ pub struct ViewerOptions {
     pub slide_mode: bool,
     pub line_numbers: bool,
     pub width_override: Option<usize>,
+    /// Center the frame when the terminal is wider than the display width.
+    pub center: bool,
     pub keys: KeyMap,
     /// Start with a file picker for this directory and no document.
     pub picker_root: Option<PathBuf>,
@@ -74,14 +76,8 @@ pub fn run(opts: ViewerOptions) -> io::Result<()> {
             clear_image_placements(&mut prelude, &mut state)?;
             let mut frame = Vec::new();
             render_frame(&mut frame, &mut state)?;
-            state.screen.present(
-                &mut stdout,
-                &prelude,
-                &frame,
-                state.cols,
-                state.rows,
-                state.term_cols,
-            )?;
+            let area = state.area();
+            state.screen.present(&mut stdout, &prelude, &frame, area)?;
             state.dirty = false;
         }
 
@@ -505,6 +501,7 @@ struct ViewerState {
     slide_mode: bool,
     line_numbers: bool,
     width_override: Option<usize>,
+    center: bool,
     keys: KeyMap,
 
     // Mode
@@ -667,6 +664,7 @@ impl ViewerState {
             slide_mode: opts.slide_mode,
             line_numbers: opts.line_numbers,
             width_override: opts.width_override,
+            center: opts.center,
             keys: opts.keys,
             search: SearchState::new(),
             toc_entries: Vec::new(),
@@ -716,6 +714,18 @@ impl ViewerState {
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), std::time::Instant::now()));
         self.dirty = true;
+    }
+
+    /// Where the frame is on the terminal. Everything but `Screen` and
+    /// `handle_event` counts columns from the left edge of the frame.
+    fn area(&self) -> Area {
+        let margin = self.term_cols.saturating_sub(self.cols);
+        Area {
+            left: if self.center { margin / 2 } else { 0 },
+            cols: self.cols,
+            rows: self.rows,
+            term_cols: self.term_cols,
+        }
     }
 
     fn content_width(&self) -> usize {
@@ -1660,7 +1670,14 @@ fn help_scroll_extent(state: &ViewerState) -> (usize, usize) {
     (help_total_rows(&sections), visible)
 }
 
-fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
+fn handle_event(state: &mut ViewerState, mut ev: Event) -> bool {
+    // Nothing in the margins can be clicked, but a drag may go on there.
+    let mut on_frame = true;
+    if let Event::Mouse(me) = &mut ev {
+        let area = state.area();
+        on_frame = area.contains_col(me.column);
+        me.column = me.column.saturating_sub(area.left);
+    }
     match ev {
         Event::Key(mut ke) if ke.kind == KeyEventKind::Press => {
             if ke.code == KeyCode::Char('c') && ke.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1871,6 +1888,7 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                 state.drag_autoscroll = 0;
                 state.selection = state
                     .selection_pos_at(me.row as usize, me.column as usize)
+                    .filter(|_| on_frame)
                     .map(|pos| Selection::new(pos, me.column));
             }
             MouseEventKind::Drag(MouseButton::Left) if state.mode == ViewMode::Normal => {
@@ -2018,7 +2036,7 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                         .line_idx_at_row(me.row as usize)
                         .is_some_and(|idx| state.is_copyable_line(idx));
                 let on_scrollbar = state.scrollbar_row_at(me.row, me.column).is_some();
-                let on_clickable = on_link || on_copyable || on_scrollbar;
+                let on_clickable = on_frame && (on_link || on_copyable || on_scrollbar);
                 if on_clickable != state.cursor_on_clickable {
                     state.cursor_on_clickable = on_clickable;
                     let mut stdout = io::stdout();
@@ -3539,6 +3557,16 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
 
                 let mut col = 0;
                 for span in spans {
+                    let expanded;
+                    let span = if span.text.contains('\t') {
+                        expanded = StyledSpan {
+                            text: expand_tabs(&span.text, ViewerState::GUTTER_COLS + col),
+                            style: span.style.clone(),
+                        };
+                        &expanded
+                    } else {
+                        span
+                    };
                     write_span(stdout, span, Some(line_bg))?;
                     col += UnicodeWidthStr::width(span.text.as_str());
                 }
@@ -4980,6 +5008,22 @@ fn apply_search_highlights(
     })
 }
 
+const TAB_STOP: usize = 8;
+
+/// Replaces tabs with spaces up to the next tab stop, for text at column `col` of
+/// the frame. The terminal's own stops don't move with a centered frame.
+fn expand_tabs(text: &str, col: usize) -> String {
+    let mut out = String::with_capacity(text.len() + TAB_STOP);
+    for (i, part) in text.split('\t').enumerate() {
+        if i > 0 {
+            let at = col + UnicodeWidthStr::width(out.as_str());
+            out.push_str(&" ".repeat(TAB_STOP - at % TAB_STOP));
+        }
+        out.push_str(part);
+    }
+    out
+}
+
 fn write_span(
     stdout: &mut impl Write,
     span: &StyledSpan,
@@ -5329,6 +5373,7 @@ mod tests {
             slide_mode: false,
             line_numbers: false,
             width_override: None,
+            center: false,
             keys: KeyMap::default(),
             picker_root: None,
         };
@@ -6767,6 +6812,7 @@ mod tests {
                 slide_mode: false,
                 line_numbers: false,
                 width_override: None,
+                center: false,
                 keys: KeyMap::default(),
                 picker_root,
             },
@@ -7165,6 +7211,92 @@ mod tests {
     }
 
     #[test]
+    fn centered_frame_moves_with_the_terminal_width() {
+        let mut state = make_state(&[], "text", None);
+        state.width_override = Some(60);
+        state.center = true;
+        for (term_cols, left) in [(100, 20), (81, 10), (60, 0), (40, 0)] {
+            handle_event(&mut state, Event::Resize(term_cols, 24));
+            assert_eq!(state.area().left, left, "{term_cols}");
+        }
+        state.center = false;
+        handle_event(&mut state, Event::Resize(100, 24));
+        assert_eq!(state.area().left, 0);
+    }
+
+    #[test]
+    fn mouse_follows_the_centered_frame() {
+        let mut state = make_state(&[], &"some words\n\n".repeat(100), None);
+        state.width_override = Some(60);
+        state.center = true;
+        handle_event(&mut state, Event::Resize(100, 24));
+
+        // The frame starts at column 20, its text at column 22.
+        handle_event(&mut state, mouse_down(1, 22 + 5));
+        assert_eq!(state.selection.unwrap().anchor, (0, 5));
+        handle_event(&mut state, mouse_up(1, 22 + 5));
+        // A drag may leave the frame.
+        handle_event(&mut state, mouse_down(1, 22 + 5));
+        handle_event(&mut state, drag_to(1, 3));
+        assert_eq!(state.selection.unwrap().cursor, (0, 0));
+        state.selection = None;
+
+        handle_event(&mut state, mouse_down(12, 59));
+        assert!(state.scrollbar_drag.is_none());
+        handle_event(&mut state, mouse_up(12, 59));
+        // Right of the frame
+        handle_event(&mut state, mouse_down(12, 80));
+        assert!(state.scrollbar_drag.is_none());
+        handle_event(&mut state, mouse_up(12, 80));
+        handle_event(&mut state, mouse_down(12, 79));
+        assert!(state.scrollbar_drag.is_some());
+        assert!(state.offset > 0);
+    }
+
+    #[test]
+    fn clicks_in_the_margins_do_nothing() {
+        for center in [true, false] {
+            let mut state = make_task_state();
+            state.width_override = Some(60);
+            state.center = center;
+            state.term_cols = 100;
+            state.cols = 60;
+            state.rows = 24;
+            let left = state.area().left;
+            let before = state.content.clone();
+            let margins = (0..left).chain(left + 60..100);
+            for col in margins {
+                handle_event(&mut state, mouse_down(1, col));
+                assert!(state.selection.is_none(), "{col}");
+                handle_event(&mut state, mouse_up(1, col));
+                assert_eq!(state.content, before, "{col}");
+                handle_event(&mut state, mouse(MouseEventKind::Moved, 1, col));
+                assert!(!state.cursor_on_clickable, "{col}");
+            }
+            // On the frame, the same row does react.
+            handle_event(&mut state, mouse_down(1, left + 2));
+            handle_event(&mut state, mouse_up(1, left + 2));
+            assert_ne!(state.content, before);
+        }
+    }
+
+    #[test]
+    fn tabs_are_expanded_when_drawn_but_kept_in_the_text() {
+        assert_eq!(expand_tabs("a\tb\t\tc", 2), "a     b               c");
+        assert_eq!(expand_tabs("日\tx", 0), "日      x");
+
+        let mut state = make_state(&[], "```\na\tb\n```\n\nx **y\tz**", None);
+        let frame = String::from_utf8(frame(&mut state)).unwrap();
+        assert!(!frame.contains('\t'), "{frame:?}");
+        // "x y" ends at column 5 of the frame.
+        assert!(frame.contains("y   z"), "{frame:?}");
+        assert!(state.wrapped.iter().any(|line| {
+            let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
+            text.contains("a\tb")
+        }));
+    }
+
+    #[test]
     fn resize_to_the_same_size_repaints() {
         let mut state = make_state(&[], "text", None);
         let present = |state: &mut ViewerState| {
@@ -7172,7 +7304,7 @@ mod tests {
             let mut out = Vec::new();
             state
                 .screen
-                .present(&mut out, b"", &frame, 80, 24, 80)
+                .present(&mut out, b"", &frame, state.area())
                 .unwrap();
             String::from_utf8(out).unwrap()
         };

@@ -39,8 +39,16 @@ struct Cli {
     theme: Option<String>,
 
     /// Maximum display width (0 = terminal width)
-    #[arg(long, short = 'w', default_value = "0")]
+    #[arg(long, short = 'w', visible_alias = "max-width", default_value = "0")]
     width: usize,
+
+    /// Center the view when the terminal is wider than the display width
+    #[arg(long, short = 'c', overrides_with = "no_center")]
+    center: bool,
+
+    /// Don't center the view, if the config file does
+    #[arg(long, overrides_with = "center")]
+    no_center: bool,
 
     /// Slide mode (horizontal rules become slide separators)
     #[arg(long, short = 's')]
@@ -161,6 +169,7 @@ fn main() {
             slide_mode: cli.slides,
             line_numbers,
             width_override: if width > 0 { Some(width) } else { None },
+            center: cli.centered(&config),
             keys,
             picker_root,
         };
@@ -239,4 +248,45 @@ fn current_dir_or_exit() -> PathBuf {
         eprintln!("Error reading current directory: {}", e);
         process::exit(1);
     })
+}
+
+impl Cli {
+    /// Whether to center the view. The flags override the config file.
+    fn centered(&self, config: &config::Config) -> bool {
+        self.center || (config.center && !self.no_center)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn center_flags_override_the_config() {
+        for (args, center, expected) in [
+            (&["mdterm"][..], false, false),
+            (&["mdterm"], true, true),
+            (&["mdterm", "--center"], false, true),
+            (&["mdterm", "--no-center"], true, false),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let config = config::Config {
+                center,
+                ..Default::default()
+            };
+            assert_eq!(cli.centered(&config), expected, "{args:?} {center}");
+        }
+    }
+
+    #[test]
+    fn last_center_flag_wins() {
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["mdterm"], args].concat()).unwrap();
+            (cli.center, cli.no_center)
+        };
+        assert_eq!(parse(&[]), (false, false));
+        assert_eq!(parse(&["-c"]), (true, false));
+        assert_eq!(parse(&["--center", "--no-center"]), (false, true));
+        assert_eq!(parse(&["--no-center", "--center"]), (true, false));
+    }
 }
