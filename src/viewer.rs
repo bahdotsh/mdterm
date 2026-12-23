@@ -21,7 +21,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::file_picker::{FilePickerState, listed_path, openable_path, sanitize_for_terminal};
 use crate::keymap::{Action, Context, KeyMap};
 use crate::markdown::SyntectRes;
-use crate::screen::{Area, Screen};
+use crate::screen::{Area, Screen, TAB_STOP};
 use crate::style::{DocumentInfo, Line, LineMeta, Style, StyledSpan, wrap_lines};
 use crate::theme::Theme;
 
@@ -3487,7 +3487,11 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
                     let prefix = "[ Loading: ";
                     let suffix = " ]";
                     let max_inner = content_width.saturating_sub(prefix.len() + suffix.len());
-                    let truncated: String = label_text.chars().take(max_inner).collect();
+                    let truncated: String = label_text
+                        .chars()
+                        .map(|c| if c == '\t' { ' ' } else { c })
+                        .take(max_inner)
+                        .collect();
                     let label = format!("{prefix}{truncated}{suffix}");
                     let label_len = label.chars().count();
                     let pad = content_width.saturating_sub(label_len) / 2;
@@ -3553,6 +3557,16 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
 
                 let mut col = 0;
                 for span in spans {
+                    let expanded;
+                    let span = if span.text.contains('\t') {
+                        expanded = StyledSpan {
+                            text: expand_tabs(&span.text, ViewerState::GUTTER_COLS + col),
+                            style: span.style.clone(),
+                        };
+                        &expanded
+                    } else {
+                        span
+                    };
                     write_span(stdout, span, Some(line_bg))?;
                     col += UnicodeWidthStr::width(span.text.as_str());
                 }
@@ -4992,6 +5006,20 @@ fn apply_search_highlights(
             style.bg = Some(theme.search_match_bg);
         }
     })
+}
+
+/// Replaces tabs with spaces up to the next tab stop, for text at column `col` of
+/// the frame. The terminal's own stops don't move with a centered frame.
+fn expand_tabs(text: &str, col: usize) -> String {
+    let mut out = String::with_capacity(text.len() + TAB_STOP);
+    for (i, part) in text.split('\t').enumerate() {
+        if i > 0 {
+            let at = col + UnicodeWidthStr::width(out.as_str());
+            out.push_str(&" ".repeat(TAB_STOP - at % TAB_STOP));
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 fn write_span(
@@ -7215,6 +7243,22 @@ mod tests {
         handle_event(&mut state, mouse_down(12, 79));
         assert!(state.scrollbar_drag.is_some());
         assert!(state.offset > 0);
+    }
+
+    #[test]
+    fn tabs_are_expanded_when_drawn_but_kept_in_the_text() {
+        assert_eq!(expand_tabs("a\tb\t\tc", 2), "a     b               c");
+        assert_eq!(expand_tabs("日\tx", 0), "日      x");
+
+        let mut state = make_state(&[], "```\na\tb\n```\n\nx **y\tz**", None);
+        let frame = String::from_utf8(frame(&mut state)).unwrap();
+        assert!(!frame.contains('\t'), "{frame:?}");
+        // "x y" ends at column 5 of the frame.
+        assert!(frame.contains("y   z"), "{frame:?}");
+        assert!(state.wrapped.iter().any(|line| {
+            let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
+            text.contains("a\tb")
+        }));
     }
 
     #[test]

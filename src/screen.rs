@@ -17,7 +17,7 @@ use crossterm::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const TAB_STOP: usize = 8;
+pub const TAB_STOP: usize = 8;
 
 /// Stands for a part of an image in the Kitty protocol, see `image.rs`.
 const KITTY_PLACEHOLDER: char = '\u{10EEEE}';
