@@ -44,10 +44,30 @@ impl Config {
 }
 
 fn config_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(dirs::config_dir)?;
-    Some(base.join("mdterm"))
+    resolve_config_dir(
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        dirs::home_dir(),
+        dirs::config_dir(),
+    )
+}
+
+/// `$XDG_CONFIG_HOME` wins, then `~/.config` if it holds an mdterm config file,
+/// then the platform directory (`~/Library/Application Support` on macOS).
+fn resolve_config_dir(
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+    platform: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg {
+        return Some(xdg.join("mdterm"));
+    }
+    if let Some(home) = home {
+        let dir = home.join(".config").join("mdterm");
+        if dir.join("config.toml").exists() {
+            return Some(dir);
+        }
+    }
+    Some(platform?.join("mdterm"))
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -74,6 +94,27 @@ mod tests {
 
     fn samples() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("themes")
+    }
+
+    #[test]
+    fn dot_config_is_used_only_when_it_has_a_config_file() {
+        let home = std::env::temp_dir().join(format!("mdterm-config-{}", std::process::id()));
+        let dot_config = home.join(".config").join("mdterm");
+        let platform = home.join("platform");
+        let resolve = |xdg: Option<PathBuf>| {
+            resolve_config_dir(xdg, Some(home.clone()), Some(platform.clone()))
+        };
+
+        fs::create_dir_all(&dot_config).unwrap();
+        let without_file = resolve(None);
+        fs::write(dot_config.join("config.toml"), "").unwrap();
+        let with_file = resolve(None);
+        let with_xdg = resolve(Some(home.join("xdg")));
+        fs::remove_dir_all(&home).unwrap();
+
+        assert_eq!(without_file, Some(platform.join("mdterm")));
+        assert_eq!(with_file, Some(dot_config));
+        assert_eq!(with_xdg, Some(home.join("xdg").join("mdterm")));
     }
 
     #[test]

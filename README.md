@@ -156,7 +156,7 @@ width = 0               # display width (0 = auto)
 
 CLI flags override config file settings.
 
-The config directory is `$XDG_CONFIG_HOME/mdterm` if `XDG_CONFIG_HOME` is set. Otherwise it is `~/.config/mdterm` on Linux, `~/Library/Application Support/mdterm` on macOS and `%APPDATA%\mdterm` on Windows.
+The config directory is `$XDG_CONFIG_HOME/mdterm` if `XDG_CONFIG_HOME` is set. Otherwise it is `~/.config/mdterm` if that folder contains a `config.toml`. Failing that, it is the platform default: `~/.config/mdterm` on Linux, `~/Library/Application Support/mdterm` on macOS and `%APPDATA%\mdterm` on Windows.
 
 ### Custom Themes
 
