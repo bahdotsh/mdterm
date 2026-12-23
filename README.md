@@ -37,6 +37,7 @@ A terminal-based Markdown viewer written in Rust. Renders Markdown files with sy
 - **Dark/light themes** — Toggle with `t`, or set via `--theme` / config file
 - **Line numbers** — Toggle with `l` for code blocks
 - **Config file** — `~/.config/mdterm/config.toml` for persistent preferences
+- **Custom key bindings** — Rebind any action in the config file
 - **Word wrapping** — Responsive re-wrapping on terminal resize
 - **JSON viewer** — Render JSON files with syntax-colored keys, values, and structure
 - **Pipe-friendly** — Outputs plain styled text when stdout is piped
@@ -71,6 +72,8 @@ mdterm README.md | less -R
 ```
 
 ## Controls
+
+These are the default keys. Most can be changed in the [config file](#key-bindings).
 
 ### Navigation
 
@@ -160,6 +163,34 @@ width = 0               # display width (0 = auto)
 CLI flags override config file settings.
 
 The config directory is `$XDG_CONFIG_HOME/mdterm` if `XDG_CONFIG_HOME` is set. Otherwise it is `~/.config/mdterm` if that folder contains a `config.toml`. Failing that, it is the platform default: `~/.config/mdterm` on Linux, `~/Library/Application Support/mdterm` on macOS and `%APPDATA%\mdterm` on Windows.
+
+### Key Bindings
+
+The `[keybindings]` table sets the keys for an action, as one key or a list. For example, to move with the Colemak home row:
+
+```toml
+[keybindings]
+scroll_down = ["n", "down"]
+scroll_up = ["e", "up"]
+next_match = "k"
+prev_match = "K"
+```
+
+- The keys you list replace the action's default keys, so include `"down"` to keep the arrow key. Actions you leave out keep their defaults, and `[]` disables an action.
+- A key you assign no longer runs the action that had it by default. Above, `n` was "next match", so that gets a new key. The help screen shows the keys in effect.
+- A key is a character (`n`, `G`, `?`) or one of `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `space`, `enter`, `tab`, `backspace`, `delete`, `insert` and `f1` to `f12`. Put `ctrl+`, `alt+` or `shift+` in front for modifiers, as in `ctrl+x` or `alt+enter`.
+- `Esc` and `Ctrl+C` can't be changed. Neither can the keys for typing in the search, heading and file picker inputs, or `Enter` in lists.
+
+| Where | Actions |
+|-------|---------|
+| Movement | `scroll_down`, `scroll_up`, `half_page_down`, `half_page_up`, `page_down`, `page_up`, `top`, `bottom`, `prev_heading`, `next_heading` |
+| Files | `next_file`, `prev_file`, `back`, `file_picker` |
+| Search and lists | `search`, `next_match`, `prev_match`, `toc`, `links`, `fuzzy_heading` |
+| Other | `help`, `copy_document`, `copy_code`, `toggle_theme`, `toggle_line_numbers`, `toggle_mouse`, `redraw`, `quit` |
+| Slide mode | `next_slide`, `prev_slide`; the scroll and page actions also change slides |
+| JSON | `json_toggle`, `json_expand`, `json_collapse`, `json_expand_all`, `json_collapse_all`, `json_graph` |
+
+Unknown actions, invalid keys and keys assigned twice are reported on stderr and ignored.
 
 ### Custom Themes
 

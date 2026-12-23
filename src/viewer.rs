@@ -19,6 +19,7 @@ use crossterm::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::file_picker::{FilePickerState, listed_path, openable_path, sanitize_for_terminal};
+use crate::keymap::{Action, Context, KeyMap};
 use crate::markdown::SyntectRes;
 use crate::screen::Screen;
 use crate::style::{DocumentInfo, Line, LineMeta, Style, StyledSpan, wrap_lines};
@@ -37,6 +38,7 @@ pub struct ViewerOptions {
     pub slide_mode: bool,
     pub line_numbers: bool,
     pub width_override: Option<usize>,
+    pub keys: KeyMap,
     /// Start with a file picker for this directory and no document.
     pub picker_root: Option<PathBuf>,
 }
@@ -454,6 +456,18 @@ fn is_help_toggle(
     }
 }
 
+fn key_context(state: &ViewerState) -> Context {
+    match state.mode {
+        ViewMode::Normal if state.slide_mode => Context::Slides,
+        ViewMode::Normal if state.json_view.is_some() => Context::Json,
+        ViewMode::Normal => Context::Normal,
+        ViewMode::Help => Context::Help,
+        ViewMode::Toc => Context::Toc,
+        ViewMode::LinkPicker => Context::Links,
+        ViewMode::Search | ViewMode::FuzzyHeading | ViewMode::FilePicker => Context::Text,
+    }
+}
+
 // ── Viewer state ────────────────────────────────────────────────────────────
 
 struct ViewerState {
@@ -484,6 +498,7 @@ struct ViewerState {
     slide_mode: bool,
     line_numbers: bool,
     width_override: Option<usize>,
+    keys: KeyMap,
 
     // Mode
     mode: ViewMode,
@@ -639,6 +654,7 @@ impl ViewerState {
             slide_mode: opts.slide_mode,
             line_numbers: opts.line_numbers,
             width_override: opts.width_override,
+            keys: opts.keys,
             search: SearchState::new(),
             toc_entries: Vec::new(),
             toc_selected: 0,
@@ -1626,12 +1642,29 @@ fn close_help(state: &mut ViewerState) {
     state.dirty = true;
 }
 
+/// Total and visible rows of the help overlay.
+fn help_scroll_extent(state: &ViewerState) -> (usize, usize) {
+    let sections = help_sections(&state.keys);
+    let (_, _, _, _, visible) =
+        help_box_dimensions(&sections, state.cols as usize, state.viewport());
+    (help_total_rows(&sections), visible)
+}
+
 fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
     match ev {
-        Event::Key(ke) if ke.kind == KeyEventKind::Press => {
+        Event::Key(mut ke) if ke.kind == KeyEventKind::Press => {
             if ke.code == KeyCode::Char('c') && ke.modifiers.contains(KeyModifiers::CONTROL) {
                 return true;
             }
+            // From here on, keys are the built-in ones
+            let context = key_context(state);
+            let Some((code, modifiers)) = state.keys.translate(context, ke.code, ke.modifiers)
+            else {
+                return false;
+            };
+            ke.code = code;
+            ke.modifiers = modifiers;
+
             // Repaint from scratch, in case another program wrote to the terminal
             if ke.code == KeyCode::Char('l') && ke.modifiers.contains(KeyModifiers::CONTROL) {
                 state.screen.invalidate();
@@ -1653,6 +1686,7 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                 return false;
             }
             if state.mode == ViewMode::Help {
+                let (total, visible) = help_scroll_extent(state);
                 let prev_scroll = state.help_scroll;
                 let prev_mode = state.mode;
                 match ke.code {
@@ -1660,9 +1694,6 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                         close_help(state);
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        let total = help_total_rows();
-                        let (_, _, _, _, visible) =
-                            help_box_dimensions(state.cols as usize, state.viewport());
                         if state.help_scroll + visible < total {
                             state.help_scroll += 1;
                         }
@@ -1671,24 +1702,16 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                         state.help_scroll = state.help_scroll.saturating_sub(1);
                     }
                     KeyCode::PageDown | KeyCode::Char(' ') => {
-                        let total = help_total_rows();
-                        let (_, _, _, _, visible) =
-                            help_box_dimensions(state.cols as usize, state.viewport());
                         state.help_scroll =
                             (state.help_scroll + visible).min(total.saturating_sub(visible));
                     }
                     KeyCode::PageUp | KeyCode::Char('b') => {
-                        let (_, _, _, _, visible) =
-                            help_box_dimensions(state.cols as usize, state.viewport());
                         state.help_scroll = state.help_scroll.saturating_sub(visible);
                     }
                     KeyCode::Home | KeyCode::Char('g') => {
                         state.help_scroll = 0;
                     }
                     KeyCode::End | KeyCode::Char('G') => {
-                        let total = help_total_rows();
-                        let (_, _, _, _, visible) =
-                            help_box_dimensions(state.cols as usize, state.viewport());
                         state.help_scroll = total.saturating_sub(visible);
                     }
                     _ => {}
@@ -1757,9 +1780,7 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                 let prev_picker = state.file_picker.as_ref().map(|p| (p.selected, p.scroll));
                 match state.mode {
                     ViewMode::Help => {
-                        let total = help_total_rows();
-                        let (_, _, _, _, visible) =
-                            help_box_dimensions(state.cols as usize, state.viewport());
+                        let (total, visible) = help_scroll_extent(state);
                         if state.help_scroll + visible < total {
                             state.help_scroll =
                                 (state.help_scroll + 3).min(total.saturating_sub(visible));
@@ -3717,7 +3738,13 @@ fn render_status_bar(stdout: &mut impl Write, state: &ViewerState) -> io::Result
         let num_slides = state.slide_boundaries.len().max(1);
         let slide_label = format!(" Slide {}/{} ", state.current_slide + 1, num_slides);
         let slide_len = slide_label.chars().count();
-        let hint = " ←/→ navigate · t theme ";
+        let hint = state.keys.hint(
+            Context::Slides,
+            &[
+                (&[Action::PrevSlide, Action::NextSlide], "navigate"),
+                (&[Action::ToggleTheme], "theme"),
+            ],
+        );
         let hint_len = hint.chars().count();
         let needed = 4 + slide_len + hint_len;
         let (show_hint, fill) = if width > needed {
@@ -3734,7 +3761,7 @@ fn render_status_bar(stdout: &mut impl Write, state: &ViewerState) -> io::Result
             Print("╰─"),
         )?;
         if show_hint {
-            queue!(stdout, SetForegroundColor(theme.help_hint), Print(hint))?;
+            queue!(stdout, SetForegroundColor(theme.help_hint), Print(&hint))?;
         }
         queue!(
             stdout,
@@ -3827,11 +3854,25 @@ fn render_status_bar(stdout: &mut impl Write, state: &ViewerState) -> io::Result
         };
         let node_len = node_label.chars().count();
 
-        let hint = if jv.diagram_mode {
-            " j/k rows · h/l parent/child · Enter toggle · H/L all · D card view "
+        const ROWS: &[Action] = &[Action::ScrollDown, Action::ScrollUp];
+        const ALL: &[Action] = &[Action::JsonCollapseAll, Action::JsonExpandAll];
+        let items: &[(&[Action], &str)] = if jv.diagram_mode {
+            &[
+                (ROWS, "rows"),
+                (&[Action::JsonCollapse, Action::JsonExpand], "parent/child"),
+                (&[Action::JsonToggle], "toggle"),
+                (ALL, "all"),
+                (&[Action::JsonGraph], "card view"),
+            ]
         } else {
-            " j/k navigate · Enter toggle · H/L collapse/expand all · D graph view "
+            &[
+                (ROWS, "navigate"),
+                (&[Action::JsonToggle], "toggle"),
+                (ALL, "collapse/expand all"),
+                (&[Action::JsonGraph], "graph view"),
+            ]
         };
+        let hint = state.keys.hint(Context::Json, items);
         let hint_len = hint.chars().count();
         let needed = 4 + bc_len + node_len + hint_len;
         let (show_hint, fill) = if width > needed {
@@ -3857,7 +3898,7 @@ fn render_status_bar(stdout: &mut impl Write, state: &ViewerState) -> io::Result
             )?;
         }
         if show_hint {
-            queue!(stdout, SetForegroundColor(theme.help_hint), Print(hint))?;
+            queue!(stdout, SetForegroundColor(theme.help_hint), Print(&hint))?;
         }
         queue!(
             stdout,
@@ -3894,7 +3935,17 @@ fn render_status_bar(stdout: &mut impl Write, state: &ViewerState) -> io::Result
     };
     let loading_len = loading_label.chars().count();
 
-    let hint = " / search · p files · o toc · f links · t theme · ? help ";
+    let hint = state.keys.hint(
+        Context::Normal,
+        &[
+            (&[Action::Search], "search"),
+            (&[Action::FilePicker], "files"),
+            (&[Action::Toc], "toc"),
+            (&[Action::Links], "links"),
+            (&[Action::ToggleTheme], "theme"),
+            (&[Action::Help], "help"),
+        ],
+    );
     let hint_len = hint.chars().count();
     let needed = 4 + hint_len + loading_len + pos_len;
     let (show_hint, fill) = if width > needed {
@@ -3911,7 +3962,7 @@ fn render_status_bar(stdout: &mut impl Write, state: &ViewerState) -> io::Result
         Print("╰─"),
     )?;
     if show_hint {
-        queue!(stdout, SetForegroundColor(theme.help_hint), Print(hint))?;
+        queue!(stdout, SetForegroundColor(theme.help_hint), Print(&hint))?;
     }
     queue!(
         stdout,
@@ -4127,7 +4178,11 @@ fn render_toc_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Resul
         (false, false) => "",
     };
 
-    let footer = " j/k ↑↓ navigate · Enter jump · Esc close ";
+    let navigate = state.keys.hint(
+        Context::Toc,
+        &[(&[Action::ScrollDown, Action::ScrollUp], "navigate")],
+    );
+    let footer = format!("{navigate}· Enter jump · Esc close ");
     let footer_len = footer.chars().count() + scroll_hint.chars().count();
     let bot_dashes = box_w.saturating_sub(3 + footer_len);
 
@@ -4138,7 +4193,7 @@ fn render_toc_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Resul
         SetForegroundColor(theme.overlay_border),
         Print("╰─"),
         SetForegroundColor(theme.overlay_muted),
-        Print(footer),
+        Print(&footer),
     )?;
     if !scroll_hint.is_empty() {
         queue!(
@@ -4287,7 +4342,11 @@ fn render_link_picker_overlay(stdout: &mut impl Write, state: &ViewerState) -> i
         }
     }
 
-    let footer = " j/k navigate · Enter open · Esc close ";
+    let navigate = state.keys.hint(
+        Context::Links,
+        &[(&[Action::ScrollDown, Action::ScrollUp], "navigate")],
+    );
+    let footer = format!("{navigate}· Enter open · Esc close ");
     let footer_len = footer.chars().count();
     let bot_dashes = box_w.saturating_sub(3 + footer_len);
 
@@ -4298,7 +4357,7 @@ fn render_link_picker_overlay(stdout: &mut impl Write, state: &ViewerState) -> i
         SetForegroundColor(theme.overlay_border),
         Print("╰─"),
         SetForegroundColor(theme.overlay_muted),
-        Print(footer),
+        Print(&footer),
         SetForegroundColor(theme.overlay_border),
         Print(format!("{}╯", "─".repeat(bot_dashes))),
         SetAttribute(Attribute::Reset),
@@ -4523,96 +4582,99 @@ fn render_fuzzy_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Res
 /// A section in the help overlay: section title + list of (key, description) pairs.
 pub(crate) struct HelpSection {
     pub title: &'static str,
-    pub entries: &'static [(&'static str, &'static str)],
+    pub entries: Vec<(String, &'static str)>,
 }
 
 /// Returns the help sections data used by the F1 help overlay.
-pub(crate) fn help_sections() -> &'static [HelpSection] {
-    static SECTIONS: &[HelpSection] = &[
+pub(crate) fn help_sections(keys: &KeyMap) -> Vec<HelpSection> {
+    let key = |action, desc| (keys.label(action), desc);
+    let fixed = |label: &str, desc| (label.to_string(), desc);
+    vec![
         HelpSection {
             title: "Navigation",
-            entries: &[
-                ("j / ↓", "Scroll down one line"),
-                ("k / ↑", "Scroll up one line"),
-                ("d / Ctrl+d", "Scroll down half page"),
-                ("u / Ctrl+u", "Scroll up half page"),
-                ("Space / PgDn", "Scroll down full page"),
-                ("b / PgUp", "Scroll up full page"),
-                ("g / Home", "Go to top"),
-                ("G / End", "Go to bottom"),
-                ("[ ", "Jump to previous heading"),
-                ("] ", "Jump to next heading"),
-                ("Tab", "Next file"),
-                ("Shift+Tab", "Previous file"),
-                ("Backspace", "Go back (after following a link)"),
+            entries: vec![
+                key(Action::ScrollDown, "Scroll down one line"),
+                key(Action::ScrollUp, "Scroll up one line"),
+                key(Action::HalfPageDown, "Scroll down half page"),
+                key(Action::HalfPageUp, "Scroll up half page"),
+                key(Action::PageDown, "Scroll down full page"),
+                key(Action::PageUp, "Scroll up full page"),
+                key(Action::Top, "Go to top"),
+                key(Action::Bottom, "Go to bottom"),
+                key(Action::PrevHeading, "Jump to previous heading"),
+                key(Action::NextHeading, "Jump to next heading"),
+                key(Action::NextFile, "Next file"),
+                key(Action::PrevFile, "Previous file"),
+                key(Action::Back, "Go back (after following a link)"),
             ],
         },
         HelpSection {
             title: "Modes",
-            entries: &[
-                ("/", "Search (regex auto-detected)"),
-                ("n", "Next search match"),
-                ("N", "Previous search match"),
-                ("o", "Table of contents"),
-                ("f", "Link picker (open URLs)"),
-                (":", "Fuzzy heading jump"),
-                ("p", "File picker"),
-                ("h / ? / F1", "This help screen"),
+            entries: vec![
+                key(Action::Search, "Search (regex auto-detected)"),
+                key(Action::NextMatch, "Next search match"),
+                key(Action::PrevMatch, "Previous search match"),
+                key(Action::Toc, "Table of contents"),
+                key(Action::Links, "Link picker (open URLs)"),
+                key(Action::FuzzyHeading, "Fuzzy heading jump"),
+                key(Action::FilePicker, "File picker"),
+                key(Action::Help, "This help screen"),
             ],
         },
         HelpSection {
             title: "Actions",
-            entries: &[
-                ("drag", "Select text and copy it"),
-                ("scrollbar", "Click or drag to scroll"),
-                ("click", "Copy heading section, list, or code block"),
-                ("Y", "Copy full document to clipboard"),
-                ("c", "Copy nearest code block"),
-                ("t", "Toggle dark / light theme"),
-                ("l", "Toggle line numbers"),
-                ("m", "Toggle mouse capture (native select)"),
-                ("Ctrl+l", "Redraw the screen"),
+            entries: vec![
+                fixed("drag", "Select text and copy it"),
+                fixed("scrollbar", "Click or drag to scroll"),
+                fixed("click", "Copy heading section, list, or code block"),
+                key(Action::CopyDocument, "Copy full document to clipboard"),
+                key(Action::CopyCode, "Copy nearest code block"),
+                key(Action::ToggleTheme, "Toggle dark / light theme"),
+                key(Action::ToggleLineNumbers, "Toggle line numbers"),
+                key(Action::ToggleMouse, "Toggle mouse capture (native select)"),
+                key(Action::Redraw, "Redraw the screen"),
             ],
         },
         HelpSection {
             title: "Quit",
-            entries: &[
-                ("q", "Quit"),
-                ("Esc", "Clear selection or search / quit"),
-                ("Ctrl+c", "Quit"),
+            entries: vec![
+                key(Action::Quit, "Quit"),
+                fixed("Esc", "Clear selection or search / quit"),
+                fixed("Ctrl+c", "Quit"),
             ],
         },
         HelpSection {
             title: "About mdterm",
-            entries: &[
-                ("Version", env!("CARGO_PKG_VERSION")),
-                ("Project", env!("CARGO_PKG_REPOSITORY")),
-                ("Issues", concat!(env!("CARGO_PKG_REPOSITORY"), "/issues")),
-                ("License", env!("CARGO_PKG_LICENSE")),
+            entries: vec![
+                fixed("Version", env!("CARGO_PKG_VERSION")),
+                fixed("Project", env!("CARGO_PKG_REPOSITORY")),
+                fixed("Issues", concat!(env!("CARGO_PKG_REPOSITORY"), "/issues")),
+                fixed("License", env!("CARGO_PKG_LICENSE")),
             ],
         },
-    ];
-    SECTIONS
+    ]
 }
 
 /// Total number of content rows in the help overlay (headers + entries + separators).
-pub(crate) fn help_total_rows() -> usize {
-    let sections = help_sections();
+pub(crate) fn help_total_rows(sections: &[HelpSection]) -> usize {
     sections.iter().map(|s| s.entries.len() + 2).sum::<usize>() - 1
 }
 
 /// Compute the help overlay box dimensions.
 /// Returns (key_col_width, desc_col_width, box_width, box_height, visible_rows).
 pub(crate) fn help_box_dimensions(
+    sections: &[HelpSection],
     term_width: usize,
     viewport: usize,
 ) -> (usize, usize, usize, usize, usize) {
-    let sections = help_sections();
+    // Room for the descriptions, however many keys an action is bound to
+    const MAX_KEY_COL: usize = 24;
     let key_col = sections
         .iter()
         .flat_map(|s| s.entries.iter().map(|(k, _)| k.chars().count()))
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(MAX_KEY_COL);
     let desc_col = sections
         .iter()
         .flat_map(|s| s.entries.iter().map(|(_, d)| d.chars().count()))
@@ -4620,7 +4682,7 @@ pub(crate) fn help_box_dimensions(
         .unwrap_or(0);
     let inner_w = key_col + desc_col + 3;
     let box_w = (inner_w + 2).max(40).min(term_width.saturating_sub(4));
-    let total_rows = help_total_rows();
+    let total_rows = help_total_rows(sections);
     let box_h = (total_rows + 2).min(viewport.saturating_sub(2));
     let visible_rows = box_h.saturating_sub(2);
     (key_col, desc_col, box_w, box_h, visible_rows)
@@ -4631,9 +4693,10 @@ fn render_help_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Resu
     let width = state.cols as usize;
     let viewport = state.viewport();
 
-    let sections = help_sections();
+    let sections = help_sections(&state.keys);
 
-    let (key_col, desc_col, box_w, box_h, visible_rows) = help_box_dimensions(width, viewport);
+    let (key_col, desc_col, box_w, box_h, visible_rows) =
+        help_box_dimensions(&sections, width, viewport);
 
     let x_off = width.saturating_sub(box_w) / 2;
     let y_off = viewport.saturating_sub(box_h) / 2 + 1;
@@ -4662,7 +4725,7 @@ fn render_help_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Resu
             rows.push((false, "", "")); // blank separator
         }
         rows.push((true, section.title, ""));
-        for (key, desc) in section.entries {
+        for (key, desc) in &section.entries {
             rows.push((false, key, desc));
         }
     }
@@ -4707,7 +4770,10 @@ fn render_help_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Resu
                 // Key + description row
                 let key_display: String = left.chars().take(key_col).collect();
                 let key_pad = key_col.saturating_sub(key_display.chars().count());
-                let desc_display: String = right.chars().take(desc_col).collect();
+                let desc_display: String = right
+                    .chars()
+                    .take(desc_col.min(inner.saturating_sub(key_col + 3)))
+                    .collect();
                 let desc_pad = inner.saturating_sub(1 + key_col + 2 + desc_display.chars().count());
                 queue!(
                     stdout,
@@ -4750,7 +4816,11 @@ fn render_help_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Resu
 
     // Footer
     let scroll_hint = if can_scroll_down { " ▼ more " } else { "" };
-    let footer = " h / ? / F1 / Esc / q  close ";
+    let mut close_keys = state
+        .keys
+        .labels(Context::Help, &[Action::Help, Action::Quit]);
+    close_keys.push("Esc".to_string());
+    let footer = format!(" {}  close ", close_keys.join(" / "));
     let footer_len = footer.chars().count() + scroll_hint.chars().count();
     let bot_dashes = box_w.saturating_sub(3 + footer_len);
     queue!(
@@ -4760,7 +4830,7 @@ fn render_help_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Resu
         SetForegroundColor(theme.overlay_border),
         Print("╰─"),
         SetForegroundColor(theme.overlay_muted),
-        Print(footer),
+        Print(&footer),
     )?;
     if can_scroll_down {
         queue!(
@@ -4952,9 +5022,9 @@ mod tests {
 
     #[test]
     fn help_sections_non_empty() {
-        let sections = help_sections();
+        let sections = help_sections(&KeyMap::default());
         assert!(sections.len() >= 3, "expected at least 3 help sections");
-        for section in sections {
+        for section in &sections {
             assert!(!section.title.is_empty());
             assert!(!section.entries.is_empty());
         }
@@ -4962,10 +5032,10 @@ mod tests {
 
     #[test]
     fn help_sections_no_duplicate_keys() {
-        let sections = help_sections();
+        let sections = help_sections(&KeyMap::default());
         let mut seen = std::collections::HashSet::new();
-        for section in sections {
-            for (key, _) in section.entries {
+        for section in &sections {
+            for (key, _) in &section.entries {
                 assert!(
                     seen.insert(key),
                     "duplicate help key: {:?} in section {:?}",
@@ -4978,9 +5048,9 @@ mod tests {
 
     #[test]
     fn help_sections_entries_have_content() {
-        let sections = help_sections();
-        for section in sections {
-            for (key, desc) in section.entries {
+        let sections = help_sections(&KeyMap::default());
+        for section in &sections {
+            for (key, desc) in &section.entries {
                 assert!(!key.is_empty(), "empty key in section {}", section.title);
                 assert!(
                     !desc.is_empty(),
@@ -5141,7 +5211,8 @@ mod tests {
 
     #[test]
     fn help_box_dimensions_reasonable_80x24() {
-        let (key_col, desc_col, box_w, box_h, visible_rows) = help_box_dimensions(80, 24);
+        let (key_col, desc_col, box_w, box_h, visible_rows) =
+            help_box_dimensions(&help_sections(&KeyMap::default()), 80, 24);
         assert!(key_col > 0);
         assert!(desc_col > 0);
         assert!(box_w >= 40, "box_w should be at least 40");
@@ -5152,7 +5223,8 @@ mod tests {
 
     #[test]
     fn help_box_dimensions_narrow_terminal() {
-        let (_, _, box_w, box_h, _) = help_box_dimensions(50, 20);
+        let (_, _, box_w, box_h, _) =
+            help_box_dimensions(&help_sections(&KeyMap::default()), 50, 20);
         assert!(
             box_w <= 46,
             "box_w should be constrained by narrow terminal"
@@ -5162,15 +5234,16 @@ mod tests {
 
     #[test]
     fn help_box_dimensions_short_viewport() {
-        let (_, _, _, box_h, visible_rows) = help_box_dimensions(120, 10);
+        let (_, _, _, box_h, visible_rows) =
+            help_box_dimensions(&help_sections(&KeyMap::default()), 120, 10);
         assert!(box_h <= 8, "box_h should be constrained by short viewport");
         assert!(visible_rows <= box_h);
     }
 
     #[test]
     fn help_total_rows_matches_sections() {
-        let total = help_total_rows();
-        let sections = help_sections();
+        let total = help_total_rows(&help_sections(&KeyMap::default()));
+        let sections = help_sections(&KeyMap::default());
         let expected: usize = sections.iter().map(|s| s.entries.len() + 2).sum::<usize>() - 1;
         assert_eq!(total, expected);
     }
@@ -5178,8 +5251,8 @@ mod tests {
     #[test]
     fn help_scroll_truncated_viewport() {
         // With a very short viewport, visible_rows < total_rows means scrolling is needed.
-        let total = help_total_rows();
-        let (_, _, _, _, visible) = help_box_dimensions(80, 10);
+        let total = help_total_rows(&help_sections(&KeyMap::default()));
+        let (_, _, _, _, visible) = help_box_dimensions(&help_sections(&KeyMap::default()), 80, 10);
         assert!(
             visible < total,
             "short viewport should truncate help: visible={visible}, total={total}"
@@ -5245,6 +5318,7 @@ mod tests {
             slide_mode: false,
             line_numbers: false,
             width_override: None,
+            keys: KeyMap::default(),
             picker_root: None,
         };
         let mut state = ViewerState::new(opts, 80, 24);
@@ -6682,6 +6756,7 @@ mod tests {
                 slide_mode: false,
                 line_numbers: false,
                 width_override: None,
+                keys: KeyMap::default(),
                 picker_root,
             },
             80,
@@ -6711,6 +6786,64 @@ mod tests {
             assert!(!key(state, KeyCode::Char(c)), "{c:?} quit the viewer");
             assert_eq!(state.mode, ViewMode::FilePicker, "{c:?} left the picker");
         }
+    }
+
+    fn with_keys(state: &mut ViewerState, config: &str) {
+        let (keys, warnings) = KeyMap::from_config(&config.parse().unwrap());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        state.keys = keys;
+    }
+
+    #[test]
+    fn configured_keys_run_their_action() {
+        let files = [PathBuf::from("a.md")];
+        let doc = "# One\n\ntext\n\n".repeat(50);
+        let mut state = make_state(&files, &doc, None);
+        with_keys(
+            &mut state,
+            "scroll_down = \"n\"\nquit = \"x\"\nhelp = \"f2\"\ntoc = \"ctrl+o\"",
+        );
+
+        key(&mut state, KeyCode::Char('n'));
+        assert_eq!(state.offset, 1);
+        key(&mut state, KeyCode::Char('j'));
+        assert_eq!(state.offset, 1);
+
+        press(&mut state, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert_eq!(state.mode, ViewMode::Toc);
+        let selected = state.toc_selected;
+        key(&mut state, KeyCode::Char('n'));
+        assert_eq!(state.toc_selected, selected + 1);
+        press(&mut state, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert_eq!(state.mode, ViewMode::Normal);
+
+        key(&mut state, KeyCode::Char('/'));
+        for c in "nx?".chars() {
+            key(&mut state, KeyCode::Char(c));
+        }
+        assert_eq!(state.search.input_buf, "nx?");
+        key(&mut state, KeyCode::F(2));
+        assert_eq!(state.mode, ViewMode::Help);
+        key(&mut state, KeyCode::Char('x'));
+        assert_eq!(state.mode, ViewMode::Search);
+        key(&mut state, KeyCode::Esc);
+
+        assert!(!key(&mut state, KeyCode::Char('q')));
+        assert!(key(&mut state, KeyCode::Char('x')));
+        assert!(press(&mut state, KeyCode::Char('c'), KeyModifiers::CONTROL));
+    }
+
+    #[test]
+    fn help_lists_configured_keys() {
+        let (keys, _) = KeyMap::from_config(&"scroll_down = \"n\"".parse().unwrap());
+        let sections = help_sections(&keys);
+        let label = |desc| {
+            let mut entries = sections.iter().flat_map(|s| &s.entries);
+            entries.find(|(_, d)| *d == desc).unwrap().0.as_str()
+        };
+        assert_eq!(label("Scroll down one line"), "n");
+        assert_eq!(label("Scroll up one line"), "k / ↑");
+        assert_eq!(label("Next search match"), "(unbound)");
     }
 
     #[test]

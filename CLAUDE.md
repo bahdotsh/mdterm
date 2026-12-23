@@ -20,7 +20,7 @@ cargo test               # run tests
 
 ## Architecture
 
-Fifteen source files in `src/`:
+Sixteen source files in `src/`:
 
 - **main.rs** — Entry point. Uses `clap` for CLI arg parsing, handles stdin/file input, dispatches to viewer (TTY), piped output, or HTML export.
 - **markdown.rs** — Stateful markdown renderer. Processes `pulldown-cmark` events into `(Vec<Line>, DocumentInfo)`. Handles syntax highlighting, math rendering (LaTeX→Unicode), image placeholders, line numbers, mermaid diagram rendering, and metadata tracking (headings, code blocks, slide breaks).
@@ -28,11 +28,12 @@ Fifteen source files in `src/`:
 - **ansi.rs** — ANSI escape sequences in the source. `strip()` takes them out before parsing and records where SGR sequences change colors and attributes; the renderer applies those by source offset. Offsets that go back to the file (task checkboxes) are mapped with `original_offset()`.
 - **style.rs** — Data types (`Style`, `StyledSpan`, `Line`, `LineMeta`, `DocumentInfo`) and word-wrapping logic. `LineMeta` tracks heading/code-block/slide metadata through wrapping.
 - **viewer.rs** — Interactive TUI with multiple view modes (Normal, Search, TOC, LinkPicker, FuzzyHeading, FilePicker, Help). Supports slide mode, auto-reload on file changes (via notify crate), multi-file switching, clipboard operations, regex search, overlay panels, and image rendering.
+- **keymap.rs** — Configurable key bindings. `KeyMap::translate()` runs before the key handlers in viewer.rs and turns a key from `[keybindings]` into the built-in key for the same action, so handlers match on built-in keys only. A new key in a handler must also be listed in `BINDINGS`. Help and hints get their key labels from here.
 - **file_picker.rs** — File picker model. Discovers Markdown files on a background thread (streamed over `mpsc`, drained by `poll()` on each event-loop tick), scores them with fuzzy subsequence matching, and tracks selection. Also converts paths for display (sanitized) and for opening (exact).
 - **picker_overlay.rs** — Draws the file picker overlay.
 - **screen.rs** — Frame output. `render_frame()` draws a complete frame into memory; `Screen::present()` replays it onto a cell grid and writes only the cells that changed since the last frame, so terminals without synchronized output don't flicker. Frames with image escapes (Kitty, iTerm2, Sixel, Terminology) are sent as is, so render code may only emit escapes that `Grid::parse()` knows.
 - **theme.rs** — Two complete themes (dark/light) with 50+ color fields including overlay, math, image, and line number colors. `with_overrides()` applies a user theme file on top; new color fields must also be listed in `color_fields!`.
-- **config.rs** — Loads `~/.config/mdterm/config.toml` for persistent settings (theme, line_numbers, width, theme_dark, theme_light) and reads custom theme files from the `themes/` folder next to it.
+- **config.rs** — Loads `~/.config/mdterm/config.toml` for persistent settings (theme, line_numbers, width, theme_dark, theme_light, keybindings) and reads custom theme files from the `themes/` folder next to it.
 - **export.rs** — HTML export with inline CSS matching the current theme.
 - **image.rs** — Terminal image rendering with three protocols: Kitty (ID-based upload/placement), iTerm2 (inline image sequences), and Unicode half-block fallback. Fetches images on background threads via `std::sync::mpsc` (non-blocking — `start_fetch()` spawns a thread per URL, `poll_completed()` drains results each event-loop tick). Also handles downscaling, caching, and terminal cell metric detection.
 - **json.rs** — JSON file viewer. Parses JSON and renders it with semantic coloring (keys, strings, numbers, booleans, nulls) and indented structure.
