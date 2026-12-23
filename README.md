@@ -155,7 +155,7 @@ Create `~/.config/mdterm/config.toml`:
 ```toml
 theme = "dark"          # "dark" or "light"
 line_numbers = false     # show line numbers in code blocks
-width = 0               # display width (0 = auto)
+width = 0               # maximum display width (0 = terminal width)
 # theme_dark = "github-dark"    # custom theme file for dark mode
 # theme_light = "github-light"  # custom theme file for light mode
 ```
@@ -218,7 +218,7 @@ Arguments:
 
 Options:
   -T, --theme <THEME>      Theme: dark or light
-  -w, --width <WIDTH>      Display width override (0 = auto)
+  -w, --width <WIDTH>      Maximum display width (0 = terminal width)
   -s, --slides             Slide mode (--- as slide separators)
   -l, --line-numbers       Show line numbers in code blocks
       --export <FORMAT>    Export format (html)

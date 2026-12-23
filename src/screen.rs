@@ -13,7 +13,7 @@ use crossterm::{
     cursor::MoveTo,
     queue,
     style::{Attribute, Color, Print, SetAttribute, SetBackgroundColor, SetForegroundColor},
-    terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
+    terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -37,7 +37,8 @@ impl Screen {
 
     /// Brings the terminal from the previous frame to `frame`, a complete
     /// drawing of a `cols` x `rows` screen. `prelude` is sent as is before it,
-    /// for sequences that don't affect cells.
+    /// for sequences that don't affect cells. The terminal has `term_cols` columns,
+    /// of which those past `cols` are kept blank.
     pub fn present(
         &mut self,
         out: &mut impl Write,
@@ -45,9 +46,12 @@ impl Screen {
         frame: &[u8],
         cols: u16,
         rows: u16,
+        term_cols: u16,
     ) -> io::Result<()> {
         let next = Grid::parse(frame, cols as usize, rows as usize);
-        let body = match &next {
+        // Frames sent as is aren't cut at `cols`, and what is there is unknown at first.
+        let clear_margin = term_cols > cols && (next.is_none() || self.shown.is_none());
+        let mut body = match &next {
             Some(next) => {
                 let prev = self
                     .shown
@@ -58,6 +62,12 @@ impl Screen {
             // Image escapes can't be expressed as cells: send the frame as is.
             None => frame.to_vec(),
         };
+        if clear_margin {
+            queue!(body, SetAttribute(Attribute::Reset))?;
+            for row in 0..rows {
+                queue!(body, MoveTo(cols, row), Clear(ClearType::UntilNewLine))?;
+            }
+        }
         // Unknown until the write has succeeded.
         self.shown = None;
         if !prelude.is_empty() || !body.is_empty() {
@@ -429,7 +439,7 @@ mod tests {
     fn present(screen: &mut Screen, frame: &str) -> String {
         let mut out = Vec::new();
         screen
-            .present(&mut out, b"", frame.as_bytes(), 10, 2)
+            .present(&mut out, b"", frame.as_bytes(), 10, 2, 10)
             .unwrap();
         String::from_utf8(out).unwrap()
     }
@@ -474,7 +484,7 @@ mod tests {
         present(&mut screen, "\x1b[1;1Hhello");
         let mut out = Vec::new();
         screen
-            .present(&mut out, b"", b"\x1b[1;1Hhello", 12, 2)
+            .present(&mut out, b"", b"\x1b[1;1Hhello", 12, 2, 12)
             .unwrap();
         assert!(String::from_utf8(out).unwrap().contains("hello"));
 
@@ -498,6 +508,30 @@ mod tests {
             assert!(present(&mut screen, &frame).contains(&frame));
             assert!(present(&mut screen, "\x1b[1;1Hhello").contains("hello"));
         }
+    }
+
+    #[test]
+    fn columns_past_the_frame_are_cleared_when_not_known_to_be_blank() {
+        let mut screen = Screen::default();
+        let mut present = |frame: &str| {
+            let mut out = Vec::new();
+            screen
+                .present(&mut out, b"", frame.as_bytes(), 10, 2, 20)
+                .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let cleared = "\x1b[1;11H\x1b[K\x1b[2;11H\x1b[K";
+        assert!(present("hello").contains(cleared));
+        assert_eq!(present("hello"), "");
+        // Not cut at the frame, so it has to be cleared after.
+        let image = "longer than ten\x1b_Ga=d,d=a\x1b\\";
+        assert!(
+            present(image)
+                .split_once(image)
+                .unwrap()
+                .1
+                .contains(cleared)
+        );
     }
 
     #[test]

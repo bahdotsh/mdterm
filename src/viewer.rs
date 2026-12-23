@@ -74,9 +74,14 @@ pub fn run(opts: ViewerOptions) -> io::Result<()> {
             clear_image_placements(&mut prelude, &mut state)?;
             let mut frame = Vec::new();
             render_frame(&mut frame, &mut state)?;
-            state
-                .screen
-                .present(&mut stdout, &prelude, &frame, state.cols, state.rows)?;
+            state.screen.present(
+                &mut stdout,
+                &prelude,
+                &frame,
+                state.cols,
+                state.rows,
+                state.term_cols,
+            )?;
             state.dirty = false;
         }
 
@@ -488,8 +493,10 @@ struct ViewerState {
     wrapped: Vec<Line>,
     doc_info: DocumentInfo,
     offset: usize,
+    /// Columns the viewer draws on: those of the terminal, up to the display width.
     cols: u16,
     rows: u16,
+    term_cols: u16,
 
     // Syntect resources (loaded once)
     syntect_res: SyntectRes,
@@ -619,6 +626,11 @@ struct LinkEntry {
     text: String,
 }
 
+/// The display width is a maximum, so a narrower terminal wins.
+fn limit_cols(term_cols: u16, max_width: Option<usize>) -> u16 {
+    max_width.map_or(term_cols, |max| max.min(term_cols as usize) as u16)
+}
+
 impl ViewerState {
     fn new(opts: ViewerOptions, cols: u16, rows: u16) -> Self {
         let (file_change_tx, file_change_rx) = mpsc::channel();
@@ -648,8 +660,9 @@ impl ViewerState {
                 code_blocks: Vec::new(),
             },
             offset: 0,
-            cols,
+            cols: limit_cols(cols, opts.width_override),
             rows,
+            term_cols: cols,
             syntect_res: SyntectRes::load(),
             slide_mode: opts.slide_mode,
             line_numbers: opts.line_numbers,
@@ -706,11 +719,7 @@ impl ViewerState {
     }
 
     fn content_width(&self) -> usize {
-        if let Some(w) = self.width_override {
-            w.saturating_sub(4)
-        } else {
-            (self.cols as usize).saturating_sub(4)
-        }
+        (self.cols as usize).saturating_sub(4)
     }
 
     fn viewport(&self) -> usize {
@@ -850,7 +859,8 @@ impl ViewerState {
     fn scrollbar_row_at(&self, term_row: u16, term_col: u16) -> Option<usize> {
         self.scrollbar()?;
         let row = (term_row as usize).checked_sub(1)?;
-        (row < self.viewport() && term_col >= self.cols.saturating_sub(2)).then_some(row)
+        let bar_cols = self.cols.saturating_sub(2)..self.cols;
+        (row < self.viewport() && bar_cols.contains(&term_col)).then_some(row)
     }
 
     fn scroll_to(&mut self, offset: usize) {
@@ -2024,7 +2034,8 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
             _ => {}
         },
         Event::Resize(c, r) => {
-            state.cols = c;
+            state.cols = limit_cols(c, state.width_override);
+            state.term_cols = c;
             state.rows = r;
             // The terminal may have moved or cut its contents, even if several
             // resizes in a row end at the size of the last frame.
@@ -3354,7 +3365,7 @@ fn clear_image_placements(out: &mut impl Write, state: &mut ViewerState) -> io::
 fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<()> {
     let width = state.cols as usize;
     let viewport = state.viewport();
-    let content_width = width.saturating_sub(4);
+    let content_width = state.content_width();
     let theme = &state.theme;
 
     // Upload any pending images (transmitted once, placed cheaply per-frame).
@@ -7126,12 +7137,43 @@ mod tests {
     }
 
     #[test]
+    fn display_width_limits_the_whole_frame() {
+        let mut state = make_state(&[], "![alt](/no/such.png)", None);
+        state.width_override = Some(100);
+        handle_event(&mut state, Event::Resize(200, 24));
+        assert_eq!((state.cols, state.content_width()), (100, 96));
+
+        let frame = String::from_utf8(frame(&mut state)).unwrap();
+        let label = "[ Loading: alt ]";
+        let pad = " ".repeat((96 - label.len()) / 2);
+        assert!(frame.contains(&format!("m{pad}{label}")), "{frame:?}");
+
+        // A narrower terminal wins, and the width comes back with the space.
+        handle_event(&mut state, Event::Resize(60, 24));
+        assert_eq!(state.cols, 60);
+        handle_event(&mut state, Event::Resize(200, 24));
+        assert_eq!(state.cols, 100);
+    }
+
+    #[test]
+    fn columns_past_the_frame_are_not_the_scrollbar() {
+        let mut state = make_state(&[], &"line\n\n".repeat(100), None);
+        state.width_override = Some(60);
+        handle_event(&mut state, Event::Resize(80, 24));
+        assert_eq!(state.scrollbar_row_at(5, 59), Some(4));
+        assert_eq!(state.scrollbar_row_at(5, 60), None);
+    }
+
+    #[test]
     fn resize_to_the_same_size_repaints() {
         let mut state = make_state(&[], "text", None);
         let present = |state: &mut ViewerState| {
             let frame = frame(state);
             let mut out = Vec::new();
-            state.screen.present(&mut out, b"", &frame, 80, 24).unwrap();
+            state
+                .screen
+                .present(&mut out, b"", &frame, 80, 24, 80)
+                .unwrap();
             String::from_utf8(out).unwrap()
         };
         assert!(present(&mut state).contains("text"));
