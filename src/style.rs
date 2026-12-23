@@ -113,22 +113,30 @@ impl Line {
     /// Selection ranges are stored as character offsets (matching the units
     /// `apply_search_highlights` works in), while mouse events arrive as display
     /// columns, so the two need bridging. A column landing on either cell of a
-    /// wide character resolves to that character's offset. Zero-width characters
-    /// (combining marks) never match on their own; they stay attached to the
-    /// preceding base character. Columns past the end of the line return the
-    /// total character count, so dragging past end-of-line selects to end-of-line.
+    /// wide character resolves to that character's offset. Characters that take no
+    /// cell of their own (combining marks, variation selectors, the tail of a
+    /// joined emoji) never match; they stay attached to the preceding base
+    /// character. Widths are measured on the text so far, as rendering does,
+    /// because such a sequence is not as wide as its characters added up. Columns
+    /// past the end of the line return the total character count, so dragging past
+    /// end-of-line selects to end-of-line.
     pub fn char_offset_at_col(&self, col: usize) -> usize {
-        let mut cells = 0;
+        let mut span_col = 0;
         let mut chars = 0;
         for span in &self.spans {
-            for ch in span.text.chars() {
-                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-                if w > 0 && col < cells + w {
-                    return chars;
+            let mut width = 0;
+            let mut base = chars;
+            for (i, ch) in span.text.char_indices() {
+                if UnicodeWidthChar::width(ch).unwrap_or(0) > 0 {
+                    base = chars;
                 }
-                cells += w;
+                width = UnicodeWidthStr::width(&span.text[..i + ch.len_utf8()]);
+                if col < span_col + width {
+                    return base;
+                }
                 chars += 1;
             }
+            span_col += width;
         }
         chars
     }
@@ -863,6 +871,19 @@ mod tests {
         assert_eq!(line.char_offset_at_col(3), 2); // 日, second cell
         assert_eq!(line.char_offset_at_col(4), 3); // 'c'
         assert_eq!(line.char_offset_at_col(5), 4); // 'd'
+    }
+
+    #[test]
+    fn char_offset_at_col_matches_rendered_emoji_width() {
+        // Sequences are narrower or wider than the sum of their characters:
+        // a variation selector widens its base, a joiner merges two emoji.
+        for (text, next) in [("⚠\u{fe0f}x", 2), ("👩\u{200d}💻x", 3)] {
+            let line = plain_line(text);
+            assert_eq!(line.display_width(), 3, "{text}");
+            assert_eq!(line.char_offset_at_col(0), 0, "{text}");
+            assert_eq!(line.char_offset_at_col(1), 0, "{text}");
+            assert_eq!(line.char_offset_at_col(2), next, "{text}");
+        }
     }
 
     #[test]

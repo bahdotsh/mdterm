@@ -211,13 +211,21 @@ impl<'a> Renderer<'a> {
         }
         if self.in_blockquote {
             self.lines.push(Line {
-                spans: vec![StyledSpan {
-                    text: BLOCKQUOTE_PREFIX_TRIMMED.to_string(),
-                    style: Style {
-                        fg: Some(self.theme.blockquote_bar),
-                        ..Style::frame()
+                spans: vec![
+                    StyledSpan {
+                        text: BLOCKQUOTE_PREFIX_TRIMMED.to_string(),
+                        style: Style {
+                            fg: Some(self.theme.blockquote_bar),
+                            ..Style::frame()
+                        },
                     },
-                }],
+                    // Zero-width content, so a copy keeps the blank line instead
+                    // of dropping the row as pure frame.
+                    StyledSpan {
+                        text: String::new(),
+                        style: Style::default(),
+                    },
+                ],
                 meta: LineMeta::None,
             });
         } else {

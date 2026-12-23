@@ -321,16 +321,18 @@ impl Selection {
         }
     }
 
-    /// Whether `pos` is far enough from the anchor to be a drag rather than a
+    /// Whether `(line, col)` is far enough from the anchor to be a drag rather than a
     /// twitchy click.
     ///
     /// Mouse reporting is cell-granular, so without a threshold one cell of
     /// trackpad drift turns "click this code block to copy it" into "copy this
-    /// one character". Any row change counts immediately; within a row the
-    /// pointer has to clear a full cell. A single character is still selectable
-    /// — move out past the threshold and come back, since `moved` latches.
-    fn exceeds_drag_threshold(anchor: (usize, usize), pos: (usize, usize)) -> bool {
-        pos.0 != anchor.0 || pos.1.abs_diff(anchor.1) > 1
+    /// one character". Any line change counts immediately; within a line the
+    /// pointer has to clear a full cell. Measured in terminal columns, not
+    /// characters, because a wide character spans two. A single character is
+    /// still selectable — move out past the threshold and come back, since
+    /// `moved` latches.
+    fn exceeds_drag_threshold(&self, line: usize, col: u16) -> bool {
+        line != self.anchor.0 || col.abs_diff(self.anchor_col) > 1
     }
 
     /// Anchor and cursor sorted into (start, end) so backwards drags work.
@@ -1234,7 +1236,8 @@ impl ViewerState {
     fn selection_pos_clamped(&self, term_row: usize, term_col: usize) -> Option<(usize, usize)> {
         let (start, end) = self.visible_line_window();
         let last = self.wrapped.len().min(end).checked_sub(1)?;
-        let idx = (start + (term_row.max(1) - 1)).min(last);
+        let row = term_row.clamp(1, self.viewport().max(1));
+        let idx = (start + row - 1).min(last);
         let line = self.wrapped.get(idx)?;
         let content_col = term_col.saturating_sub(Self::GUTTER_COLS);
         Some((idx, line.char_offset_at_col(content_col)))
@@ -1364,6 +1367,9 @@ impl ViewerState {
             && let Some(sel) = self.selection.as_mut()
         {
             sel.cursor = pos;
+            // The document moved under the pointer, so the release must copy
+            // rather than run the click action on the pressed line.
+            sel.moved = true;
         }
         true
     }
@@ -1696,27 +1702,15 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                     .map(|pos| Selection::new(pos, me.column));
             }
             MouseEventKind::Drag(MouseButton::Left) if state.mode == ViewMode::Normal => {
-                // Arm autoscroll while the pointer rests at a viewport edge. The
-                // event loop advances it on a timer, because a stationary pointer
-                // produces no further motion events to drive it.
                 let row = me.row as usize;
                 let viewport = state.viewport();
-                state.drag_autoscroll = if state.selection.is_none_or(|s| !s.dragging) {
-                    0
-                } else if row <= 1 {
-                    -1
-                } else if viewport > 0 && row >= viewport {
-                    1
-                } else {
-                    0
-                };
                 state.drag_col = me.column;
 
                 if let Some(pos) = state.selection_pos_clamped(row, me.column as usize)
                     && let Some(sel) = state.selection.as_mut()
                     && sel.dragging
                 {
-                    if !sel.moved && Selection::exceeds_drag_threshold(sel.anchor, pos) {
+                    if !sel.moved && sel.exceeds_drag_threshold(pos.0, me.column) {
                         sel.moved = true;
                     }
                     // Below the threshold the cursor stays pinned to the anchor,
@@ -1729,6 +1723,25 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                         state.dirty = true;
                     }
                 }
+
+                // Arm autoscroll while the pointer rests at a viewport edge. The
+                // event loop advances it on a timer, because a stationary pointer
+                // produces no further motion events to drive it. The edge rows
+                // are also clickable content, so there it takes a real drag;
+                // leaving the content area is unambiguous.
+                let outside = row < 1 || row > viewport;
+                state.drag_autoscroll = if state
+                    .selection
+                    .is_none_or(|s| !s.dragging || !(s.moved || outside))
+                {
+                    0
+                } else if row <= 1 {
+                    -1
+                } else if row >= viewport {
+                    1
+                } else {
+                    0
+                };
             }
             MouseEventKind::Up(MouseButton::Left) if state.mode == ViewMode::Normal => {
                 state.drag_autoscroll = 0;
@@ -5216,14 +5229,14 @@ mod tests {
 
     #[test]
     fn drag_threshold_ignores_a_single_cell_but_not_a_row_change() {
-        let anchor = (2, 5);
-        assert!(!Selection::exceeds_drag_threshold(anchor, (2, 5)));
-        assert!(!Selection::exceeds_drag_threshold(anchor, (2, 6)));
-        assert!(!Selection::exceeds_drag_threshold(anchor, (2, 4)));
-        assert!(Selection::exceeds_drag_threshold(anchor, (2, 7)));
-        assert!(Selection::exceeds_drag_threshold(anchor, (2, 3)));
+        let sel = Selection::new((2, 5), 7);
+        assert!(!sel.exceeds_drag_threshold(2, 7));
+        assert!(!sel.exceeds_drag_threshold(2, 8));
+        assert!(!sel.exceeds_drag_threshold(2, 6));
+        assert!(sel.exceeds_drag_threshold(2, 9));
+        assert!(sel.exceeds_drag_threshold(2, 5));
         // A row change counts immediately, however small the column move.
-        assert!(Selection::exceeds_drag_threshold(anchor, (3, 5)));
+        assert!(sel.exceeds_drag_threshold(3, 7));
     }
 
     #[test]
@@ -5320,6 +5333,14 @@ mod tests {
     fn selection_text_strips_blockquote_prefix() {
         let mut state = make_rendered_state("> quoted\n", 80);
         assert_eq!(select_all(&mut state).trim(), "quoted");
+    }
+
+    #[test]
+    fn selection_text_keeps_blank_lines_inside_a_blockquote() {
+        // The row between quoted paragraphs draws only the bar. It is still a
+        // blank line of the document, not a border.
+        let mut state = make_rendered_state("> one\n>\n> two\n", 80);
+        assert_eq!(select_all(&mut state).trim(), "one\n\ntwo");
     }
 
     #[test]
@@ -5548,6 +5569,18 @@ mod tests {
     }
 
     #[test]
+    fn selection_pos_clamped_stops_at_the_last_visible_row() {
+        // The status bar is one row below the content. Dragging onto it must not
+        // select the line that is still scrolled off screen.
+        let state = make_long_state();
+        let viewport = state.viewport();
+        assert_eq!(
+            state.selection_pos_clamped(viewport + 1, 2),
+            Some((viewport - 1, 0))
+        );
+    }
+
+    #[test]
     fn selection_pos_clamped_none_for_empty_document() {
         let state = make_state_with_lines(vec![]);
         assert_eq!(state.selection_pos_clamped(1, 2), None);
@@ -5751,6 +5784,19 @@ mod tests {
     }
 
     #[test]
+    fn drag_threshold_counts_cells_not_characters() {
+        // Two cells of travel is one wide character. Measured in characters it
+        // would still be a click, and this click writes the file.
+        let mut state = make_task_state();
+        state.wrapped[0].spans = vec![span("日本語", None)];
+        handle_event(&mut state, mouse_down(1, 2));
+        handle_event(&mut state, drag_to(1, 4));
+        handle_event(&mut state, mouse_up(1, 4));
+        assert_eq!(state.content, "- [ ] do the thing");
+        assert_eq!(last_copied().as_deref(), Some("日"));
+    }
+
+    #[test]
     fn drag_returning_to_the_anchor_does_not_dispatch_a_click() {
         // `moved` latches, so a wandering drag cannot decay back into a click
         // that would toggle the checkbox and write the file.
@@ -5833,14 +5879,39 @@ mod tests {
     fn release_disarms_autoscroll() {
         let mut state = make_long_state();
         let viewport = state.viewport() as u16;
-        // Press and release on the same cell so the gesture stays a click: that
-        // keeps this test off the clipboard path while still arming autoscroll,
-        // which the drag handler does from the row alone.
-        handle_event(&mut state, mouse_down(viewport, 2));
+        handle_event(&mut state, mouse_down(1, 2));
         handle_event(&mut state, drag_to(viewport, 2));
         assert_eq!(state.drag_autoscroll, 1, "edge drag arms autoscroll");
         handle_event(&mut state, mouse_up(viewport, 2));
         assert_eq!(state.drag_autoscroll, 0);
+    }
+
+    #[test]
+    fn jittery_click_on_an_edge_row_does_not_autoscroll() {
+        // The first and last rows are ordinary content. Holding a click there
+        // must not scroll the document out from under the pointer.
+        let mut state = make_long_state();
+        let viewport = state.viewport() as u16;
+        handle_event(&mut state, mouse_down(viewport, 2));
+        handle_event(&mut state, drag_to(viewport, 3));
+        assert!(!state.step_drag_autoscroll());
+        assert_eq!(state.offset, 0);
+    }
+
+    #[test]
+    fn autoscroll_makes_the_gesture_a_drag() {
+        // Pressing the top row and pulling into the title bar resolves to the
+        // same line, so only the scroll itself can mark this as a drag. Without
+        // that, the release would run the click action.
+        let mut state = make_long_state();
+        state.offset = 10;
+        handle_event(&mut state, mouse_down(1, 2));
+        handle_event(&mut state, drag_to(0, 2));
+        assert!(state.step_drag_autoscroll());
+        assert_eq!(state.offset, 9);
+        assert!(state.selection.unwrap().moved);
+        handle_event(&mut state, mouse_up(0, 2));
+        assert_eq!(last_copied().as_deref(), Some("line 9\n"));
     }
 
     #[test]
@@ -5985,6 +6056,20 @@ mod tests {
         handle_event(&mut state, mouse_up(viewport, 2));
         assert!(!state.step_drag_autoscroll());
         assert_eq!(state.offset, 0, "the document must not scroll under search");
+    }
+
+    #[test]
+    fn help_and_file_picker_cancel_a_drag_too() {
+        for code in [KeyCode::F(1), KeyCode::Char('p')] {
+            let mut state = make_long_state();
+            let viewport = state.viewport() as u16;
+            handle_event(&mut state, mouse_down(1, 2));
+            handle_event(&mut state, drag_to(viewport, 2));
+            key(&mut state, code);
+            assert_ne!(state.mode, ViewMode::Normal);
+            assert!(state.selection.is_none(), "{code:?}");
+            assert_eq!(state.drag_autoscroll, 0, "{code:?}");
+        }
     }
 
     #[test]
