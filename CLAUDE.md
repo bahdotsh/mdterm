@@ -20,12 +20,14 @@ cargo test               # run tests
 
 ## Architecture
 
-Ten source files in `src/`:
+Twelve source files in `src/`:
 
 - **main.rs** — Entry point. Uses `clap` for CLI arg parsing, handles stdin/file input, dispatches to viewer (TTY), piped output, or HTML export.
 - **markdown.rs** — Stateful markdown renderer. Processes `pulldown-cmark` events into `(Vec<Line>, DocumentInfo)`. Handles syntax highlighting, math rendering (LaTeX→Unicode), image placeholders, line numbers, mermaid diagram rendering, and metadata tracking (headings, code blocks, slide breaks).
 - **style.rs** — Data types (`Style`, `StyledSpan`, `Line`, `LineMeta`, `DocumentInfo`) and word-wrapping logic. `LineMeta` tracks heading/code-block/slide metadata through wrapping.
-- **viewer.rs** — Interactive TUI with multiple view modes (Normal, Search, TOC, LinkPicker, FuzzyHeading). Supports slide mode, auto-reload on file changes (via notify crate), multi-file switching, clipboard operations, regex search, overlay panels, and image rendering.
+- **viewer.rs** — Interactive TUI with multiple view modes (Normal, Search, TOC, LinkPicker, FuzzyHeading, FilePicker, Help). Supports slide mode, auto-reload on file changes (via notify crate), multi-file switching, clipboard operations, regex search, overlay panels, and image rendering.
+- **file_picker.rs** — File picker model. Discovers Markdown files on a background thread (streamed over `mpsc`, drained by `poll()` on each event-loop tick), scores them with fuzzy subsequence matching, and tracks selection. Also converts paths for display (sanitized) and for opening (exact).
+- **picker_overlay.rs** — Draws the file picker overlay.
 - **theme.rs** — Two complete themes (dark/light) with 40+ color fields including overlay, math, image, and line number colors.
 - **config.rs** — Loads `~/.config/mdterm/config.toml` for persistent settings (theme, line_numbers, width).
 - **export.rs** — HTML export with inline CSS matching the current theme.
