@@ -1421,12 +1421,18 @@ fn wrap_cell(spans: &[StyledSpan], width: usize) -> Vec<Vec<StyledSpan>> {
                             while i < chars.len() {
                                 let cw =
                                     unicode_width::UnicodeWidthChar::width(chars[i]).unwrap_or(0);
-                                if chunk_w + cw > width - col && chunk_w > 0 {
+                                if chunk_w + cw > width - col && col + chunk_w > 0 {
                                     break;
                                 }
                                 chunk.push(chars[i]);
                                 chunk_w += cw;
                                 i += 1;
+                            }
+                            if chunk.is_empty() {
+                                // A wide character does not fit in the last cell.
+                                lines.push(std::mem::take(&mut current));
+                                col = 0;
+                                continue;
                             }
                             col += chunk_w;
                             current.push(StyledSpan {
@@ -2194,6 +2200,15 @@ mod tests {
             "x".repeat(200)
         );
         assert_table_fits(&input, 32);
+    }
+
+    #[test]
+    fn table_wrap_keeps_wide_characters_inside_odd_width_columns() {
+        let input = format!(
+            "| ID | Text |\n| --- | --- |\n| 12 | {} |",
+            "漢字".repeat(20)
+        );
+        assert_table_fits(&input, 23);
     }
 
     #[test]
