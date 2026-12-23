@@ -7,7 +7,7 @@ use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseButton, MouseEventKind,
+        MouseButton, MouseEvent, MouseEventKind,
     },
     execute, queue,
     style::{Attribute, Color, Print, SetAttribute, SetBackgroundColor, SetForegroundColor},
@@ -295,6 +295,64 @@ impl ViewMode {
     }
 }
 
+// ── Scrollbar ───────────────────────────────────────────────────────────────
+
+/// Position of the scrollbar thumb. Rows count from the top of the content area.
+///
+/// Used for drawing and for mouse input, so that what the pointer grabs is what
+/// is on screen.
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct Scrollbar {
+    thumb_start: usize,
+    thumb_size: usize,
+    /// Highest possible `thumb_start`.
+    track_range: usize,
+    max_offset: usize,
+}
+
+impl Scrollbar {
+    /// Returns `None` if all lines fit in the viewport.
+    fn new(total: usize, viewport: usize, offset: usize) -> Option<Self> {
+        if viewport == 0 || total <= viewport {
+            return None;
+        }
+        let thumb_size = (viewport * viewport / total).max(1);
+        let track_range = viewport - thumb_size;
+        let max_offset = total - viewport;
+        Some(Self {
+            thumb_start: offset.min(max_offset) * track_range / max_offset,
+            thumb_size,
+            track_range,
+            max_offset,
+        })
+    }
+
+    fn thumb_contains(&self, row: usize) -> bool {
+        (self.thumb_start..self.thumb_start + self.thumb_size).contains(&row)
+    }
+
+    /// The scroll offset that puts the top of the thumb on `thumb_start`.
+    ///
+    /// Rounds up because `new` rounds down: the thumb is then drawn on exactly
+    /// the row asked for.
+    fn offset_for(&self, thumb_start: usize) -> usize {
+        if self.track_range == 0 {
+            return 0;
+        }
+        (thumb_start.min(self.track_range) * self.max_offset).div_ceil(self.track_range)
+    }
+}
+
+/// A scrollbar drag in progress.
+#[derive(Copy, Clone, Debug)]
+struct ScrollbarDrag {
+    /// Row within the thumb that the pointer holds.
+    grab: usize,
+    /// Terminal row of the last event. One thumb row stands for many lines, so
+    /// motion within a row must not move the document.
+    row: u16,
+}
+
 // ── Mouse selection ─────────────────────────────────────────────────────────
 
 /// Time between autoscroll steps while a drag is held past a viewport edge.
@@ -511,6 +569,9 @@ struct ViewerState {
     // recompute the selection cursor without a new mouse event.
     drag_col: u16,
 
+    // Set while the scrollbar thumb is held with the mouse
+    scrollbar_drag: Option<ScrollbarDrag>,
+
     // Pre-computed list content keyed by list_id (built from pre-wrap lines
     // so that word-wrapping doesn't introduce artificial line breaks).
     list_contents: std::collections::HashMap<usize, String>,
@@ -610,6 +671,7 @@ impl ViewerState {
             drag_autoscroll: 0,
             autoscroll_due: Instant::now(),
             drag_col: 0,
+            scrollbar_drag: None,
             list_contents: std::collections::HashMap::new(),
             nav_history: Vec::new(),
             json_view: None,
@@ -653,6 +715,7 @@ impl ViewerState {
             self.selection = None;
             self.drag_autoscroll = 0;
         }
+        self.scrollbar_drag = None;
         self.mode = mode;
     }
 
@@ -756,6 +819,29 @@ impl ViewerState {
             return 0; // slides handle their own offset
         }
         self.wrapped.len().saturating_sub(self.viewport())
+    }
+
+    fn scrollbar(&self) -> Option<Scrollbar> {
+        if self.slide_mode {
+            return None;
+        }
+        Scrollbar::new(self.wrapped.len(), self.viewport(), self.offset)
+    }
+
+    /// The scrollbar row at a terminal position, if the scrollbar is there.
+    ///
+    /// The blank column to its left counts too, as one cell is hard to hit.
+    fn scrollbar_row_at(&self, term_row: u16, term_col: u16) -> Option<usize> {
+        self.scrollbar()?;
+        let row = (term_row as usize).checked_sub(1)?;
+        (row < self.viewport() && term_col >= self.cols.saturating_sub(2)).then_some(row)
+    }
+
+    fn scroll_to(&mut self, offset: usize) {
+        if offset != self.offset {
+            self.offset = offset;
+            self.dirty = true;
+        }
     }
 
     fn toggle_theme(&mut self) {
@@ -1660,6 +1746,7 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                 ViewMode::Help => {}
             }
         }
+        Event::Mouse(me) if handle_scrollbar_mouse(state, me) => {}
         Event::Mouse(me) => match me.kind {
             MouseEventKind::ScrollDown => {
                 let prev_offset = state.offset;
@@ -1889,7 +1976,7 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
             MouseEventKind::Moved if state.mode == ViewMode::Normal => {
                 // Some terminals emit Moved alongside Drag; don't let the
                 // hand-cursor logic fight an in-progress selection.
-                if state.selection.is_some_and(|s| s.dragging) {
+                if state.selection.is_some_and(|s| s.dragging) || state.scrollbar_drag.is_some() {
                     return false;
                 }
                 let on_link = state
@@ -1899,7 +1986,8 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                     && state
                         .line_idx_at_row(me.row as usize)
                         .is_some_and(|idx| state.is_copyable_line(idx));
-                let on_clickable = on_link || on_copyable;
+                let on_scrollbar = state.scrollbar_row_at(me.row, me.column).is_some();
+                let on_clickable = on_link || on_copyable || on_scrollbar;
                 if on_clickable != state.cursor_on_clickable {
                     state.cursor_on_clickable = on_clickable;
                     let mut stdout = io::stdout();
@@ -1926,6 +2014,62 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
         _ => {}
     }
     false
+}
+
+/// Scrolls with the scrollbar. Returns true if the event was consumed.
+///
+/// Pressing the thumb holds it where it was grabbed. Pressing the track centers
+/// the thumb on the pointer, and the same press can go on as a drag.
+fn handle_scrollbar_mouse(state: &mut ViewerState, me: MouseEvent) -> bool {
+    match me.kind {
+        // Overlays cover the document, so only the modes without one scroll it.
+        MouseEventKind::Down(MouseButton::Left)
+            if matches!(state.mode, ViewMode::Normal | ViewMode::Search) =>
+        {
+            // A drag whose release never arrived ends here.
+            state.scrollbar_drag = None;
+            let Some(row) = state.scrollbar_row_at(me.row, me.column) else {
+                return false;
+            };
+            let Some(bar) = state.scrollbar() else {
+                return false;
+            };
+            // A finished selection stays, as it does with the wheel.
+            if state.selection.is_some_and(|s| s.dragging) {
+                state.selection = None;
+                state.dirty = true;
+            }
+            state.drag_autoscroll = 0;
+
+            let grab = if bar.thumb_contains(row) {
+                row - bar.thumb_start
+            } else {
+                let half = bar.thumb_size / 2;
+                let thumb_start = row.saturating_sub(half).min(bar.track_range);
+                state.scroll_to(bar.offset_for(thumb_start));
+                // Not `half`: near the ends the thumb can't center on the pointer.
+                row - thumb_start
+            };
+            state.scrollbar_drag = Some(ScrollbarDrag { grab, row: me.row });
+            true
+        }
+        // The column is ignored, so the pointer may leave the scrollbar.
+        MouseEventKind::Drag(MouseButton::Left) => {
+            let Some(drag) = state.scrollbar_drag.as_mut() else {
+                return false;
+            };
+            if drag.row != me.row {
+                drag.row = me.row;
+                let thumb_start = (me.row as usize).saturating_sub(1 + drag.grab);
+                if let Some(bar) = state.scrollbar() {
+                    state.scroll_to(bar.offset_for(thumb_start));
+                }
+            }
+            true
+        }
+        MouseEventKind::Up(MouseButton::Left) => state.scrollbar_drag.take().is_some(),
+        _ => false,
+    }
 }
 
 /// Returns true if the key was consumed by JSON interactive navigation.
@@ -2332,6 +2476,7 @@ fn handle_normal(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) -> 
                 }
                 // App-level selection needs mouse events; drop any active one.
                 state.selection = None;
+                state.scrollbar_drag = None;
                 state.set_toast("Mouse capture OFF — native terminal select");
             } else {
                 let _ = execute!(stdout, EnableMouseCapture);
@@ -3213,22 +3358,7 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
     // from the next slide never bleeds into the viewport.
     let (slide_start, slide_end) = state.visible_line_window();
 
-    // Scrollbar
-    let total = state.wrapped.len();
-    let has_scrollbar = !state.slide_mode && total > viewport && viewport > 0;
-    let (thumb_start, thumb_end) = if has_scrollbar {
-        let thumb_size = (viewport * viewport / total).max(1).min(viewport);
-        let max_off = total.saturating_sub(viewport);
-        let track_range = viewport.saturating_sub(thumb_size);
-        let pos = if max_off > 0 && track_range > 0 {
-            state.offset * track_range / max_off
-        } else {
-            0
-        };
-        (pos, (pos + thumb_size).min(viewport))
-    } else {
-        (0, 0)
-    };
+    let scrollbar = state.scrollbar();
 
     // Title
     let title = sanitize_for_terminal(&state.filename);
@@ -3418,7 +3548,7 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
         )?;
 
         // Scrollbar / right border
-        if has_scrollbar && row >= thumb_start && row < thumb_end {
+        if scrollbar.is_some_and(|bar| bar.thumb_contains(row)) {
             queue!(
                 stdout,
                 SetForegroundColor(theme.scrollbar_thumb),
@@ -3426,7 +3556,7 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
                 SetAttribute(Attribute::Reset),
             )?;
         } else {
-            let bar_color = if has_scrollbar {
+            let bar_color = if scrollbar.is_some() {
                 theme.scrollbar_track
             } else {
                 theme.border
@@ -4434,6 +4564,7 @@ pub(crate) fn help_sections() -> &'static [HelpSection] {
             title: "Actions",
             entries: &[
                 ("drag", "Select text and copy it"),
+                ("scrollbar", "Click or drag to scroll"),
                 ("click", "Copy heading section, list, or code block"),
                 ("Y", "Copy full document to clipboard"),
                 ("c", "Copy nearest code block"),
@@ -6065,6 +6196,105 @@ mod tests {
     fn make_long_state() -> ViewerState {
         // rows = 24 in the test helper, so viewport() == 22.
         make_state_with_lines((0..40).map(|i| text_line(&format!("line {i}"))).collect())
+    }
+
+    // ── Scrollbar mouse input ───────────────────────────────────────────────
+
+    /// 220 lines in 22 rows: a 2-row thumb with 20 rows of travel.
+    fn make_scrollbar_state() -> ViewerState {
+        make_state_with_lines((0..220).map(|i| text_line(&format!("line {i}"))).collect())
+    }
+
+    const BAR_COL: u16 = 79;
+
+    #[test]
+    fn scrollbar_offset_round_trips_to_the_same_thumb_row() {
+        for viewport in 1..40 {
+            for total in viewport + 1..viewport * 12 {
+                let bar = Scrollbar::new(total, viewport, 0).unwrap();
+                for start in 0..=bar.track_range {
+                    let offset = bar.offset_for(start);
+                    assert!(offset <= bar.max_offset);
+                    let moved = Scrollbar::new(total, viewport, offset).unwrap();
+                    assert_eq!(moved.thumb_start, start, "{total} lines in {viewport}");
+                }
+                if bar.track_range > 0 {
+                    assert_eq!(bar.offset_for(bar.track_range), bar.max_offset);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scrollbar_track_click_jumps_and_starts_no_selection() {
+        let mut state = make_scrollbar_state();
+        handle_event(&mut state, mouse_down(12, BAR_COL));
+        assert_eq!(state.scrollbar().unwrap().thumb_start, 10);
+        assert!(state.selection.is_none());
+        handle_event(&mut state, mouse_up(12, BAR_COL));
+        assert!(state.scrollbar_drag.is_none());
+
+        handle_event(&mut state, mouse_down(22, BAR_COL));
+        assert_eq!(state.offset, state.max_offset());
+        handle_event(&mut state, mouse_up(22, BAR_COL));
+        handle_event(&mut state, mouse_down(1, BAR_COL));
+        assert_eq!(state.offset, 0);
+    }
+
+    #[test]
+    fn scrollbar_drag_follows_the_pointer_and_clamps() {
+        let mut state = make_scrollbar_state();
+        handle_event(&mut state, mouse_down(2, BAR_COL)); // second row of the thumb
+        assert_eq!(state.offset, 0, "grabbing the thumb does not scroll");
+        // Leaving the column keeps the drag, and selects no text.
+        handle_event(&mut state, drag_to(7, 10));
+        assert_eq!(state.scrollbar().unwrap().thumb_start, 5);
+        assert!(state.selection.is_none());
+        handle_event(&mut state, drag_to(23, BAR_COL));
+        assert_eq!(state.offset, state.max_offset());
+        handle_event(&mut state, drag_to(0, BAR_COL));
+        assert_eq!(state.offset, 0);
+
+        handle_event(&mut state, mouse_up(0, BAR_COL));
+        handle_event(&mut state, drag_to(12, BAR_COL));
+        assert_eq!(state.offset, 0, "the release ends the drag");
+    }
+
+    #[test]
+    fn scrollbar_drag_within_a_row_keeps_the_offset() {
+        let mut state = make_scrollbar_state();
+        state.offset = 5; // still drawn on the first thumb row
+        handle_event(&mut state, mouse_down(1, BAR_COL));
+        handle_event(&mut state, drag_to(1, BAR_COL - 1));
+        assert_eq!(state.offset, 5);
+        handle_event(&mut state, drag_to(0, BAR_COL));
+        assert_eq!(state.offset, 0, "pulling up reaches the top");
+    }
+
+    #[test]
+    fn scrollbar_ignores_the_mouse_when_not_drawn() {
+        let mut short = make_state_with_lines(vec![text_line("hello")]);
+        handle_event(&mut short, mouse_down(1, BAR_COL));
+        assert!(short.scrollbar_drag.is_none());
+
+        let mut slides = make_scrollbar_state();
+        slides.slide_mode = true;
+        handle_event(&mut slides, mouse_down(12, BAR_COL));
+        assert!(slides.scrollbar_drag.is_none());
+
+        let mut overlay = make_scrollbar_state();
+        overlay.set_mode(ViewMode::Toc);
+        handle_event(&mut overlay, mouse_down(12, BAR_COL));
+        assert_eq!(overlay.offset, 0);
+    }
+
+    #[test]
+    fn opening_an_overlay_ends_a_scrollbar_drag() {
+        let mut state = make_scrollbar_state();
+        handle_event(&mut state, mouse_down(1, BAR_COL));
+        state.set_mode(ViewMode::Toc);
+        handle_event(&mut state, drag_to(12, BAR_COL));
+        assert_eq!(state.offset, 0);
     }
 
     #[test]

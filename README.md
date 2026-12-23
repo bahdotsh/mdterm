@@ -86,6 +86,7 @@ mdterm README.md | less -R
 | `[` / `]` | Previous / next heading |
 | `Backspace` | Go back (after following a local file link) |
 | Mouse scroll | Scroll up/down |
+| Click / drag scrollbar | Jump to a position / scroll through the document |
 
 ### Search
 
