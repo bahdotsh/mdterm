@@ -425,6 +425,12 @@ impl<'a> Renderer<'a> {
         self.item_marker_pending && self.item_hangs.last() == Some(&width)
     }
 
+    /// Whether the current line has text of an item. Adds up the whole line, so
+    /// call it only where a block starts, not for every event.
+    fn has_item_text(&self) -> bool {
+        !self.item_hangs.is_empty() && !self.only_marker_pending()
+    }
+
     /// Whether the current line is text of a list item itself, not of a
     /// definition or blockquote inside it.
     fn in_item_text(&self) -> bool {
@@ -438,13 +444,14 @@ impl<'a> Renderer<'a> {
     /// is on the line with the marker.
     fn item_meta(&mut self, has_marker: bool) -> LineMeta {
         let list_id = self.list_id;
-        match self.current_task_checked.take() {
-            Some(checked) if has_marker => LineMeta::TaskItem {
+        if has_marker && let Some(checked) = self.current_task_checked.take() {
+            LineMeta::TaskItem {
                 list_id,
                 checked,
                 bracket_offset: self.current_task_bracket_pos.take().unwrap_or(0),
-            },
-            _ => LineMeta::ListItem { list_id },
+            }
+        } else {
+            LineMeta::ListItem { list_id }
         }
     }
 
@@ -1178,8 +1185,7 @@ impl<'a> Renderer<'a> {
                     Tag::Heading { .. } | Tag::BlockQuote(_) | Tag::CodeBlock(_) | Tag::Table(_)
                 )
         );
-        let has_item_text = !self.item_hangs.is_empty() && !self.only_marker_pending();
-        if is_block && (!self.definitions.is_empty() || has_item_text) {
+        if is_block && (!self.definitions.is_empty() || self.has_item_text()) {
             self.flush_line();
         }
 
@@ -1601,8 +1607,11 @@ impl<'a> Renderer<'a> {
 
             Event::SoftBreak => {
                 self.push_reminder_text(" ");
-                let style = self.current_style();
-                self.push_span(" ", style);
+                // A `<br>` at the end of a source line has already broken it
+                if self.in_table || !self.current_spans.is_empty() {
+                    let style = self.current_style();
+                    self.push_span(" ", style);
+                }
             }
 
             Event::HardBreak => {
@@ -2565,6 +2574,32 @@ mod tests {
         }
         let (lines, _) = render_test("a<b>b</b>");
         assert_eq!(lines[0].spans.len(), 2);
+
+        // The newline after the tag doesn't indent the next line
+        for (doc, expected) in [
+            ("a<br>\nb", ["a", "b"]),
+            ("- a<br>\n  b", ["  • a", "    b"]),
+            ("> a<br>\n> b", ["  ┃ a", "  ┃ b"]),
+        ] {
+            let (lines, _) = render_test(doc);
+            let texts: Vec<String> = lines[..2].iter().map(line_text).collect();
+            assert_eq!(texts, expected, "{doc:?}");
+        }
+    }
+
+    #[test]
+    fn long_list_items_render_in_linear_time() {
+        // Compared with a paragraph, so that the speed of the machine doesn't
+        // matter. Quadratic time makes the item hundreds of times slower.
+        let text = "word *em* `c` more\n  ".repeat(10_000);
+        let time = |doc: &str| {
+            let start = std::time::Instant::now();
+            render_test(doc);
+            start.elapsed()
+        };
+        let paragraph = time(&text);
+        let item = time(&format!("- {text}"));
+        assert!(item < paragraph * 20, "{item:?}, paragraph {paragraph:?}");
     }
 
     #[test]
