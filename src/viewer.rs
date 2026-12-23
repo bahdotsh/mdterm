@@ -5145,6 +5145,10 @@ fn apply_search_highlights(
             style.bold = true;
         } else {
             style.bg = Some(theme.search_match_bg);
+            // The text color of a label only suits the background it just lost
+            if style.label.is_some() {
+                style.fg = Some(theme.fg);
+            }
         }
     })
 }
@@ -6240,6 +6244,36 @@ mod tests {
             .map(|s| s.text.as_str())
             .collect();
         assert_eq!(highlighted, "cd");
+    }
+
+    #[test]
+    fn labels_stay_readable_under_search_and_selection() {
+        use crate::theme::{Theme, contrast};
+
+        for theme in [Theme::dark(), Theme::light()] {
+            let (lines, _) =
+                crate::markdown::render("TODO: a", 80, &theme, &RenderOptions::default());
+            let spans = &lines
+                .iter()
+                .find(|line| line.spans.iter().any(|s| s.style.label.is_some()))
+                .unwrap()
+                .spans;
+            // Only "TODO" matches, so the colon keeps the colors of the label
+            let matched = apply_search_highlights(spans, &[(0, 4, false)], &theme);
+            assert_eq!(matched[0].text, "TODO");
+            assert_eq!(matched[0].style.bg, Some(theme.search_match_bg));
+            assert_eq!(matched[1].text, ":");
+            assert_eq!(matched[1].style.bg, Some(theme.label_todo_bg));
+
+            let current = apply_search_highlights(spans, &[(0, 4, true)], &theme);
+            let selected = apply_selection_highlight(&matched, (0, 4), &theme);
+            assert_eq!(selected[0].style.bg, Some(theme.selection_bg));
+            for span in [&matched[0], &matched[1], &current[0], &selected[0]] {
+                let (fg, bg) = (span.style.fg.unwrap(), span.style.bg.unwrap());
+                let ratio = contrast(fg, bg);
+                assert!(ratio >= 4.5, "{fg:?} on {bg:?}: {ratio:.2}");
+            }
+        }
     }
 
     // ── Mouse event wiring (click vs. drag) ─────────────────────────────────
