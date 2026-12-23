@@ -1671,9 +1671,12 @@ fn help_scroll_extent(state: &ViewerState) -> (usize, usize) {
 }
 
 fn handle_event(state: &mut ViewerState, mut ev: Event) -> bool {
+    // Nothing in the margins can be clicked, but a drag may go on there.
+    let mut on_frame = true;
     if let Event::Mouse(me) = &mut ev {
-        // Left of the frame counts as its border.
-        me.column = me.column.saturating_sub(state.area().left);
+        let area = state.area();
+        on_frame = area.contains_col(me.column);
+        me.column = me.column.saturating_sub(area.left);
     }
     match ev {
         Event::Key(mut ke) if ke.kind == KeyEventKind::Press => {
@@ -1885,6 +1888,7 @@ fn handle_event(state: &mut ViewerState, mut ev: Event) -> bool {
                 state.drag_autoscroll = 0;
                 state.selection = state
                     .selection_pos_at(me.row as usize, me.column as usize)
+                    .filter(|_| on_frame)
                     .map(|pos| Selection::new(pos, me.column));
             }
             MouseEventKind::Drag(MouseButton::Left) if state.mode == ViewMode::Normal => {
@@ -2032,7 +2036,7 @@ fn handle_event(state: &mut ViewerState, mut ev: Event) -> bool {
                         .line_idx_at_row(me.row as usize)
                         .is_some_and(|idx| state.is_copyable_line(idx));
                 let on_scrollbar = state.scrollbar_row_at(me.row, me.column).is_some();
-                let on_clickable = on_link || on_copyable || on_scrollbar;
+                let on_clickable = on_frame && (on_link || on_copyable || on_scrollbar);
                 if on_clickable != state.cursor_on_clickable {
                     state.cursor_on_clickable = on_clickable;
                     let mut stdout = io::stdout();
@@ -7233,9 +7237,11 @@ mod tests {
         handle_event(&mut state, mouse_down(1, 22 + 5));
         assert_eq!(state.selection.unwrap().anchor, (0, 5));
         handle_event(&mut state, mouse_up(1, 22 + 5));
-        handle_event(&mut state, mouse_down(1, 3));
-        assert_eq!(state.selection.unwrap().anchor, (0, 0));
-        handle_event(&mut state, mouse_up(1, 3));
+        // A drag may leave the frame.
+        handle_event(&mut state, mouse_down(1, 22 + 5));
+        handle_event(&mut state, drag_to(1, 3));
+        assert_eq!(state.selection.unwrap().cursor, (0, 0));
+        state.selection = None;
 
         handle_event(&mut state, mouse_down(12, 59));
         assert!(state.scrollbar_drag.is_none());
@@ -7247,6 +7253,33 @@ mod tests {
         handle_event(&mut state, mouse_down(12, 79));
         assert!(state.scrollbar_drag.is_some());
         assert!(state.offset > 0);
+    }
+
+    #[test]
+    fn clicks_in_the_margins_do_nothing() {
+        for center in [true, false] {
+            let mut state = make_task_state();
+            state.width_override = Some(60);
+            state.center = center;
+            state.term_cols = 100;
+            state.cols = 60;
+            state.rows = 24;
+            let left = state.area().left;
+            let before = state.content.clone();
+            let margins = (0..left).chain(left + 60..100);
+            for col in margins {
+                handle_event(&mut state, mouse_down(1, col));
+                assert!(state.selection.is_none(), "{col}");
+                handle_event(&mut state, mouse_up(1, col));
+                assert_eq!(state.content, before, "{col}");
+                handle_event(&mut state, mouse(MouseEventKind::Moved, 1, col));
+                assert!(!state.cursor_on_clickable, "{col}");
+            }
+            // On the frame, the same row does react.
+            handle_event(&mut state, mouse_down(1, left + 2));
+            handle_event(&mut state, mouse_up(1, left + 2));
+            assert_ne!(state.content, before);
+        }
     }
 
     #[test]

@@ -33,6 +33,13 @@ pub struct Area {
     pub term_cols: u16,
 }
 
+impl Area {
+    /// Whether a column of the terminal belongs to the frame.
+    pub fn contains_col(&self, term_col: u16) -> bool {
+        (self.left..self.left + self.cols).contains(&term_col)
+    }
+}
+
 /// What the terminal currently shows, as far as we know.
 #[derive(Default)]
 pub struct Screen {
