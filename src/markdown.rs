@@ -385,6 +385,10 @@ impl<'a> Renderer<'a> {
             // Text after the first line of a list item (a hard break or another
             // paragraph) lines up with the text after the marker.
             let has_marker = std::mem::take(&mut self.item_marker_pending);
+            let meta = match meta {
+                LineMeta::None if self.in_item_text() => self.item_meta(has_marker),
+                meta => meta,
+            };
             let hang = match self.item_hangs.last() {
                 Some(&hang) if has_marker => hang,
                 _ => self.text_column(),
@@ -421,17 +425,26 @@ impl<'a> Renderer<'a> {
         self.item_marker_pending && self.item_hangs.last() == Some(&width)
     }
 
-    /// The metadata for the text of the current list item.
-    fn take_item_meta(&mut self) -> LineMeta {
+    /// Whether the current line is text of a list item itself, not of a
+    /// definition or blockquote inside it.
+    fn in_item_text(&self) -> bool {
+        let outer_lists = self.definitions.last().map_or(0, |&(_, lists)| lists);
+        let in_inner_quote =
+            self.in_blockquote && self.item_hangs.len() <= self.blockquote_item_depth;
+        self.list_stack.len() > outer_lists && !in_inner_quote
+    }
+
+    /// The metadata for a line of the current list item. The checkbox of a task
+    /// is on the line with the marker.
+    fn item_meta(&mut self, has_marker: bool) -> LineMeta {
+        let list_id = self.list_id;
         match self.current_task_checked.take() {
-            Some(checked) => LineMeta::TaskItem {
-                list_id: self.list_id,
+            Some(checked) if has_marker => LineMeta::TaskItem {
+                list_id,
                 checked,
                 bracket_offset: self.current_task_bracket_pos.take().unwrap_or(0),
             },
-            None => LineMeta::ListItem {
-                list_id: self.list_id,
-            },
+            _ => LineMeta::ListItem { list_id },
         }
     }
 
@@ -1165,11 +1178,9 @@ impl<'a> Renderer<'a> {
                     Tag::Heading { .. } | Tag::BlockQuote(_) | Tag::CodeBlock(_) | Tag::Table(_)
                 )
         );
-        if is_block && !self.definitions.is_empty() {
+        let has_item_text = !self.item_hangs.is_empty() && !self.only_marker_pending();
+        if is_block && (!self.definitions.is_empty() || has_item_text) {
             self.flush_line();
-        } else if is_block && !self.item_hangs.is_empty() && !self.only_marker_pending() {
-            let meta = self.take_item_meta();
-            self.flush_line_with_meta(meta);
         }
 
         match event {
@@ -1357,6 +1368,8 @@ impl<'a> Renderer<'a> {
 
             Event::Start(Tag::Item) => {
                 self.item_has_nested_list = false;
+                self.current_task_checked = None;
+                self.current_task_bracket_pos = None;
                 // Lists inside a definition are indented from its text
                 let (column, outer_lists) = self.definitions.last().copied().unwrap_or((0, 0));
                 let depth = self.list_stack.len().saturating_sub(outer_lists + 1);
@@ -1382,8 +1395,7 @@ impl<'a> Renderer<'a> {
                 );
             }
             Event::End(TagEnd::Item) => {
-                let meta = self.take_item_meta();
-                self.flush_line_with_meta(meta);
+                self.flush_line();
                 self.item_hangs.pop();
                 if self.list_stack.len() <= 1 && self.item_has_nested_list {
                     self.push_empty_line();
@@ -2506,6 +2518,41 @@ mod tests {
                     ..
                 }
             ));
+        }
+    }
+
+    #[test]
+    fn every_line_of_a_list_item_has_its_metadata() {
+        // "T" is a line with a checkbox, "L" another line of an item
+        for (doc, expected) in [
+            ("- [ ] a<br>b<br>c\n- [ ] d", "T:a L:b L:c T:d"),
+            ("- [ ] a  \n  b\n- d", "T:a L:b L:d"),
+            ("- a<br>b\n  > c\n- d", "L:a L:b -:c L:d"),
+            ("- [ ] a\n\n  b\n\n- [ ] c", "T:a L:b T:c"),
+            ("- [ ] a\n  - b\n  - [ ] c", "T:a L:b T:c"),
+            ("- # a\n- b", "-:a L:b"),
+            ("> - [ ] a<br>b", "T:a L:b"),
+            ("t\n: - [ ] a\n    > b\n  - c", "-:t T:a -:b L:c"),
+            ("t\n: a<br>b", "-:t -:a -:b"),
+        ] {
+            let (lines, _) = render_test(doc);
+            let found: Vec<String> = lines
+                .iter()
+                .filter_map(|line| {
+                    let text = line_text(line);
+                    let last = text.chars().last().filter(char::is_ascii_alphabetic)?;
+                    let kind = match line.meta {
+                        LineMeta::TaskItem { bracket_offset, .. } => {
+                            assert_eq!(&doc[bracket_offset..bracket_offset + 3], "[ ]");
+                            'T'
+                        }
+                        LineMeta::ListItem { .. } => 'L',
+                        _ => '-',
+                    };
+                    Some(format!("{kind}:{last}"))
+                })
+                .collect();
+            assert_eq!(found.join(" "), expected, "{doc:?}");
         }
     }
 
