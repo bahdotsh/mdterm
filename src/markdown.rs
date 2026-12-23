@@ -45,6 +45,12 @@ struct Renderer<'a> {
     list_stack: Vec<ListKind>,
     item_has_nested_list: bool,
     list_id: usize,
+    /// Text column of each open list item, innermost last
+    item_hangs: Vec<usize>,
+    /// The marker of the innermost item is in `current_spans`, not flushed yet
+    item_marker_pending: bool,
+    /// Number of list items open around the current blockquote
+    blockquote_item_depth: usize,
 
     // Task list state
     source: &'a str,
@@ -117,6 +123,9 @@ impl<'a> Renderer<'a> {
             list_stack: Vec::new(),
             item_has_nested_list: false,
             list_id: 0,
+            item_hangs: Vec::new(),
+            item_marker_pending: false,
+            blockquote_item_depth: 0,
             source,
             current_task_checked: None,
             current_task_bracket_pos: None,
@@ -293,10 +302,23 @@ impl<'a> Renderer<'a> {
                     },
                 });
             }
+            // Text after the first line of a list item (a hard break or another
+            // paragraph) lines up with the text after the marker. A blockquote
+            // inside the item has its own bar at the left margin instead.
+            let has_marker = std::mem::take(&mut self.item_marker_pending);
+            let in_item = !self.in_blockquote || self.item_hangs.len() > self.blockquote_item_depth;
+            let hang = match self.item_hangs.last() {
+                Some(&hang) if has_marker || in_item => hang,
+                _ => 0,
+            };
+            if hang > 0 && !has_marker {
+                spans.push(StyledSpan::indent(hang));
+            }
             spans.append(&mut self.current_spans);
             self.lines.push(Line {
                 spans,
                 meta,
+                hang,
                 ..Default::default()
             });
         }
@@ -1015,17 +1037,24 @@ impl<'a> Renderer<'a> {
                     text: heading_text,
                 });
                 if matches!(level, HeadingLevel::H1) {
-                    let last_w = self.lines.last().map(|l| l.display_width()).unwrap_or(0);
-                    if last_w > 0 {
+                    let (last_w, hang) = self
+                        .lines
+                        .last()
+                        .map(|l| (l.display_width().min(self.width), l.hang))
+                        .unwrap_or((0, 0));
+                    if last_w > hang {
                         self.lines.push(Line {
-                            spans: vec![StyledSpan {
-                                text: "━".repeat(last_w.min(self.width)),
-                                style: Style {
-                                    fg: Some(self.theme.h1),
-                                    dim: true,
-                                    ..Style::frame()
+                            spans: vec![
+                                StyledSpan::indent(hang),
+                                StyledSpan {
+                                    text: "━".repeat(last_w - hang),
+                                    style: Style {
+                                        fg: Some(self.theme.h1),
+                                        dim: true,
+                                        ..Style::frame()
+                                    },
                                 },
-                            }],
+                            ],
                             meta: LineMeta::None,
                             ..Default::default()
                         });
@@ -1044,6 +1073,7 @@ impl<'a> Renderer<'a> {
 
             Event::Start(Tag::BlockQuote(_)) => {
                 self.in_blockquote = true;
+                self.blockquote_item_depth = self.item_hangs.len();
             }
             Event::End(TagEnd::BlockQuote) => {
                 self.in_blockquote = false;
@@ -1109,6 +1139,9 @@ impl<'a> Renderer<'a> {
                     }
                     None => String::new(),
                 };
+                self.item_hangs
+                    .push(UnicodeWidthStr::width(bullet.as_str()));
+                self.item_marker_pending = true;
                 self.push_span(
                     &bullet,
                     Style {
@@ -1130,6 +1163,7 @@ impl<'a> Renderer<'a> {
                     }
                 };
                 self.flush_line_with_meta(meta);
+                self.item_hangs.pop();
                 if self.list_stack.len() <= 1 && self.item_has_nested_list {
                     self.push_empty_line();
                 }
@@ -1333,6 +1367,14 @@ impl<'a> Renderer<'a> {
                         ..Default::default()
                     },
                 );
+                // The checkbox is part of the marker, also after "1. "
+                if let Some(hang) = self.item_hangs.last_mut() {
+                    *hang = self
+                        .current_spans
+                        .iter()
+                        .map(|s| UnicodeWidthStr::width(s.text.as_str()))
+                        .sum();
+                }
             }
 
             // Math rendering
@@ -2466,6 +2508,90 @@ mod tests {
     }
 
     // ── Blockquotes ─────────────────────────────────────────────────────────
+
+    fn wrapped_text(input: &str, width: usize) -> Vec<String> {
+        let res = SyntectRes::load();
+        let (lines, _) = render_with(input, width, &Theme::dark(), false, &res);
+        let wrapped = crate::style::wrap_lines(&lines, width);
+        for line in &wrapped {
+            assert!(line.display_width() <= width, "{:?}", line_text(line));
+        }
+        let mut text: Vec<String> = wrapped.iter().map(line_text).collect();
+        while text.last().is_some_and(|l| l.trim().is_empty()) {
+            text.pop();
+        }
+        text
+    }
+
+    #[test]
+    fn wrapped_list_items_align_with_their_text() {
+        for (input, expected) in [
+            ("- aaaa bbbb cccc", vec!["  • aaaa bbbb", "    cccc"]),
+            ("10. aaaa bbbb", vec!["  10. aaaa", "      bbbb"]),
+            ("- [ ] aaaa bbbb cccc", vec!["  ○ aaaa bbbb", "    cccc"]),
+            ("1. [x] aa bbbb cc", vec!["  1. ✓ aa bbbb", "       cc"]),
+            ("- **aaaa** bbbb `cc`", vec!["  • aaaa bbbb", "    `cc`"]),
+            // Words that don't fit break next to the marker
+            ("- aaaabbbbccccdddd", vec!["  • aaaabbbbcc", "    ccdddd"]),
+            ("- 你好世界测试", vec!["  • 你好世界测", "    试"]),
+        ] {
+            assert_eq!(wrapped_text(input, 14), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn wrapped_nested_and_quoted_list_items_align() {
+        assert_eq!(
+            wrapped_text("- aaaa bbbb cccc dddd\n  - eeee ffff gggg", 20),
+            [
+                "  • aaaa bbbb cccc",
+                "    dddd",
+                "      • eeee ffff",
+                "        gggg"
+            ]
+        );
+        assert_eq!(
+            wrapped_text("> - aaaa bbbb cccc", 18),
+            ["  ┃   • aaaa bbbb", "  ┃     cccc"]
+        );
+    }
+
+    #[test]
+    fn later_lines_of_a_list_item_align_with_the_first() {
+        assert_eq!(
+            wrapped_text("- one  \n  two\n\n  three four five\n\nsix", 14),
+            [
+                "  • one",
+                "    two",
+                "",
+                "    three four",
+                "    five",
+                "",
+                "six"
+            ]
+        );
+        // The bar of a quote inside an item stays at the margin, and so does
+        // its text.
+        assert_eq!(
+            wrapped_text("- one\n\n  > two", 14),
+            ["  • one", "", "  ┃ two"]
+        );
+    }
+
+    #[test]
+    fn deeply_nested_list_items_use_the_full_width_when_narrow() {
+        assert_eq!(
+            wrapped_text("- a\n  - b\n    - cc dd ee\n\n      ff gg hh ii", 16),
+            [
+                "  • a",
+                "      • b",
+                "          • cc",
+                "dd ee",
+                "",
+                "ff gg hh ii"
+            ]
+        );
+    }
 
     #[test]
     fn blockquote_produces_styled_output() {
