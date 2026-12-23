@@ -44,6 +44,17 @@ pub struct StyledSpan {
     pub style: Style,
 }
 
+impl StyledSpan {
+    /// Blank columns that align text with the line above. They are layout, not
+    /// content, so a copy leaves them out.
+    pub fn indent(cols: usize) -> Self {
+        StyledSpan {
+            text: " ".repeat(cols),
+            style: Style::frame(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum LineMeta {
     #[default]
@@ -88,6 +99,11 @@ pub struct Line {
     /// empty). Lets a copy rejoin the pieces instead of pasting a newline the
     /// document does not have.
     pub soft_wrap: Option<String>,
+    /// Column where the text of a list item starts, after its marker, or 0 for
+    /// other lines. The leading spans fill exactly this many columns (not
+    /// counting a blockquote bar), and `wrap_lines` indents continuation lines
+    /// by as much.
+    pub hang: usize,
 }
 
 impl Line {
@@ -187,9 +203,10 @@ pub fn wrap_lines(lines: &[Line], width: usize) -> Vec<Line> {
             let content_line = Line {
                 spans: line.spans.iter().skip(1).cloned().collect(),
                 meta: LineMeta::None,
+                hang: line.hang,
                 ..Default::default()
             };
-            let wrapped = word_wrap(&content_line, inner_width);
+            let wrapped = wrap_hanging(&content_line, inner_width);
             let prefix_span = StyledSpan {
                 text: BLOCKQUOTE_PREFIX.to_string(),
                 style: prefix_span.style,
@@ -200,7 +217,7 @@ pub fn wrap_lines(lines: &[Line], width: usize) -> Vec<Line> {
                 result.push(w);
             }
         } else {
-            let mut wrapped = word_wrap(line, width);
+            let mut wrapped = wrap_hanging(line, width);
             // Propagate metadata to all wrapped lines for clickable types
             // (ListItem, Heading) so click-to-copy works on continuation lines.
             // Other types only propagate to the first line.
@@ -264,6 +281,53 @@ fn clip_line(line: &Line, width: usize) -> Line {
     }
 }
 
+/// Word-wrap `line`, keeping continuation lines aligned with the text after the
+/// list marker instead of the marker itself.
+fn wrap_hanging(line: &Line, width: usize) -> Vec<Line> {
+    if line.hang == 0 {
+        return word_wrap(line, width);
+    }
+    // Deep nesting on a narrow terminal: aligning would squeeze the text into a
+    // sliver, so give it the full width and drop any indentation.
+    if line.hang > width / 2 {
+        let flat = Line {
+            spans: line
+                .spans
+                .iter()
+                .skip_while(|s| s.style.decoration)
+                .cloned()
+                .collect(),
+            ..Default::default()
+        };
+        return word_wrap(&flat, width);
+    }
+
+    let mut col = 0;
+    let marker_len = line
+        .spans
+        .iter()
+        .take_while(|s| {
+            let in_marker = col < line.hang;
+            col += UnicodeWidthStr::width(s.text.as_str());
+            in_marker
+        })
+        .count();
+    let (marker, content) = line.spans.split_at(marker_len);
+    let content = Line {
+        spans: content.to_vec(),
+        ..Default::default()
+    };
+    let mut wrapped = word_wrap(&content, width - line.hang);
+    for (i, w) in wrapped.iter_mut().enumerate() {
+        if i == 0 {
+            w.spans.splice(0..0, marker.iter().cloned());
+        } else {
+            w.spans.insert(0, StyledSpan::indent(line.hang));
+        }
+    }
+    wrapped
+}
+
 fn word_wrap(line: &Line, width: usize) -> Vec<Line> {
     let mut segments: Vec<StyledSpan> = Vec::new();
     for span in &line.spans {
@@ -322,6 +386,7 @@ fn word_wrap(line: &Line, width: usize) -> Vec<Line> {
                 spans: std::mem::take(&mut current),
                 meta: LineMeta::None,
                 soft_wrap: gap.take(),
+                ..Default::default()
             });
             gap = Some(
                 dropped
@@ -366,6 +431,7 @@ fn word_wrap(line: &Line, width: usize) -> Vec<Line> {
                         spans: std::mem::take(&mut current),
                         meta: LineMeta::None,
                         soft_wrap: gap.take(),
+                        ..Default::default()
                     });
                     gap = Some(String::new());
                     col = 0;
@@ -386,6 +452,7 @@ fn word_wrap(line: &Line, width: usize) -> Vec<Line> {
             spans: current,
             meta: LineMeta::None,
             soft_wrap: gap.take(),
+            ..Default::default()
         });
     }
 

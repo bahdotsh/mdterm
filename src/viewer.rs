@@ -984,7 +984,9 @@ impl ViewerState {
         self.link_entries.clear();
         let mut prev_url: Option<String> = None;
         for line in &self.wrapped {
-            for span in &line.spans {
+            // Skip the indent or blockquote bar that starts a wrapped line, so
+            // it doesn't split a link that continues there.
+            for span in line.spans.iter().filter(|s| !s.style.decoration) {
                 if let Some(ref url) = span.style.link_url {
                     let text = span.text.trim().to_string();
                     if text.is_empty() {
@@ -5504,6 +5506,8 @@ mod tests {
         for (md, expected) in [
             (format!("{prose}\n"), prose.to_string()),
             (format!("> {prose}\n"), prose.to_string()),
+            (format!("- {prose}\n"), format!("• {prose}")),
+            (format!("- one\n\n  {prose}\n"), format!("• one\n\n{prose}")),
             (
                 "```\nlet a = b +  c + d + e + f;\nnext\n```\n".to_string(),
                 "let a = b +  c + d + e + f;\nnext".to_string(),
@@ -5512,6 +5516,18 @@ mod tests {
             let mut state = make_rendered_state(&md, 18);
             assert!(state.wrapped.iter().any(|l| l.soft_wrap.is_some()));
             assert_eq!(select_all(&mut state).trim(), expected);
+        }
+    }
+
+    #[test]
+    fn wrapped_link_is_listed_once() {
+        for prefix in ["", "- ", "> ", "> - "] {
+            let md = format!("{prefix}[some link text that wraps](https://example.com)\n");
+            let mut state = make_rendered_state(&md, 20);
+            assert!(state.wrapped.iter().any(|l| l.soft_wrap.is_some()));
+            state.finalize_layout();
+            let texts: Vec<_> = state.link_entries.iter().map(|l| l.text.as_str()).collect();
+            assert_eq!(texts, ["some link text that wraps"], "{prefix:?}");
         }
     }
 
