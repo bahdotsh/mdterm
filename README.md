@@ -14,7 +14,7 @@ A terminal-based Markdown viewer written in Rust. Renders Markdown files with sy
 
 - **Interactive TUI** — Scroll, navigate with keyboard and mouse
 - **Syntax highlighting** — Code blocks highlighted via syntect (base16-ocean.dark / InspiredGitHub themes)
-- **Rich formatting** — Headings, bold, italic, strikethrough, `==highlight==`, lists, blockquotes, tables, interactive checkboxes
+- **Rich formatting** — Headings, bold, italic, strikethrough, `==highlight==`, lists, definition lists (`: definition` below a term), blockquotes, tables, interactive checkboxes
 - **Inline images** — Renders images in the terminal via Kitty, iTerm2, or Unicode half-block fallback
 - **Clickable links** — OSC 8 hyperlinks in supporting terminals
 - **In-document search** — `/` to search with regex support, `n`/`N` to jump between matches
