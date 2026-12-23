@@ -14,10 +14,10 @@ A terminal-based Markdown viewer written in Rust. Renders Markdown files with sy
 
 - **Interactive TUI** — Scroll, navigate with keyboard and mouse
 - **Syntax highlighting** — Code blocks highlighted via syntect (base16-ocean.dark / InspiredGitHub themes)
-- **Rich formatting** — Headings, bold, italic, strikethrough, `==highlight==`, lists, definition lists (`: definition` below a term), blockquotes, tables, interactive checkboxes
+- **Rich formatting** — Headings, bold, italic, strikethrough, `==highlight==`, lists, definition lists (`: definition` below a term), blockquotes, tables, task checkboxes you can click to tick
 - **Labels** — `TODO:`, `FIXME:`, `LATER:` and `WONTFIX:` stand out with a background color; add your own words in the config file
 - **Reminders** — Press `r` to list the labels of a document with the text after them, and jump to one
-- **Inline images** — Renders images in the terminal via Kitty, iTerm2, or Unicode half-block fallback
+- **Inline images** — Renders images in the terminal via the Kitty, iTerm2, Sixel or Terminology protocol, with a Unicode half-block fallback. Works inside tmux; see [Images](#images)
 - **Clickable links** — OSC 8 hyperlinks in supporting terminals
 - **In-document search** — `/` to search with regex support, `n`/`N` to jump between matches
 - **Table of contents** — Press `o` to browse and jump to any heading
@@ -42,12 +42,20 @@ A terminal-based Markdown viewer written in Rust. Renders Markdown files with sy
 - **Custom key bindings** — Rebind any action in the config file
 - **Word wrapping** — Responsive re-wrapping on terminal resize
 - **Wide tables and diagrams** — Scroll sideways instead of wrapping or cutting them off
-- **JSON viewer** — Render JSON files with syntax-colored keys, values, and structure
+- **JSON viewer** — Render JSON files with syntax-colored keys, values, and structure; collapse and expand nodes, or switch to a graph view
 - **Pipe-friendly** — Outputs plain styled text when stdout is piped
 
 ## Installation
 
-Requires Rust 1.85+ (edition 2024).
+With Cargo, from [crates.io](https://crates.io/crates/mdterm) (requires Rust 1.85+):
+
+```bash
+cargo install mdterm
+```
+
+Or download a prebuilt binary for Linux, macOS or Windows from the [releases page](https://github.com/bahdotsh/mdterm/releases).
+
+To install from a checkout of this repository:
 
 ```bash
 cargo install --path .
@@ -66,6 +74,8 @@ mdterm --slides deck.md             # slide mode
 mdterm --export html doc.md > out.html  # export to HTML
 mdterm --theme light README.md      # light theme
 mdterm -l README.md                 # line numbers in code blocks
+mdterm -w 100 -c README.md          # at most 100 columns wide, centered
+git log --color | mdterm            # keep the colors of command output
 ```
 
 When piped, mdterm outputs styled text without the interactive viewer:
@@ -119,6 +129,8 @@ These are the default keys. Most can be changed in the [config file](#key-bindin
 | Click heading | Copy heading section to clipboard |
 | Click list | Copy entire list to clipboard |
 | Click code block | Copy code block to clipboard |
+| Click checkbox | Tick or untick a task, and save the change to the file |
+| Click link | Open a URL in the browser, or follow a local file link |
 | `Y` | Copy entire document to clipboard |
 | `c` | Copy nearest code block to clipboard |
 | `m` | Toggle mouse capture (hand the mouse back to the terminal) |
@@ -155,6 +167,21 @@ The directory is scanned in the background. Hidden directories (except `.github`
 | `G` / `End` | Last slide |
 
 The lists of a document (contents, links, reminders) are not available in slide mode.
+
+### JSON Viewer
+
+A `.json` file opens as a tree, with one node selected.
+
+| Key | Action |
+|-----|--------|
+| `j` / `k` (or `Down` / `Up`) | Select the next / previous node |
+| `Enter` / `Space` | Collapse or expand the selected node |
+| `l` / `Right` | Expand the selected node |
+| `h` / `Left` | Collapse the selected node |
+| `L` / `H` | Expand / collapse all nodes |
+| `D` | Switch between the tree and the graph view |
+
+Here `h` collapses a node, so the help screen is on `?` and `F1`.
 
 ## Configuration
 
@@ -225,6 +252,22 @@ LATER = false       # no longer a label
 - `r` lists the labels of the document. `Enter` jumps to the selected one.
 
 Invalid entries are reported on stderr and ignored.
+
+### Images
+
+mdterm picks the image protocol from the terminal it runs in:
+
+| Protocol | Terminals |
+|----------|-----------|
+| Kitty | Kitty, Ghostty, WezTerm, Konsole |
+| iTerm2 | iTerm2 |
+| Sixel | foot, mlterm, mintty, Contour |
+| Terminology | Terminology |
+| Half blocks | Everything else |
+
+Inside tmux, the Kitty and iTerm2 protocols need `set -g allow-passthrough on` in `tmux.conf`. Without it, mdterm uses Sixel if tmux is 3.3 or newer and has `allow-sixel-images` on, and half blocks otherwise.
+
+To choose the protocol yourself, set `MDTERM_IMAGE_PROTOCOL` to `kitty`, `kitty-unicode` (the Kitty protocol as used inside tmux), `iterm2`, `sixel`, `terminology` or `halfblock`.
 
 ### Custom Themes
 
