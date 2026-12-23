@@ -10,7 +10,7 @@ use crossterm::style::Color;
 use pulldown_cmark::{Event, Tag};
 
 use crate::highlight;
-use crate::theme::{Theme, parse_hex_color};
+use crate::theme::{Theme, contrast, parse_hex_color};
 
 /// What a label is for. Themes have a color for each kind.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -140,15 +140,17 @@ impl LabelSet {
             .map_or("", |label| label.word.as_str())
     }
 
-    /// The background color of a label.
-    pub fn bg(&self, label: u8, theme: &Theme) -> Color {
-        match self.labels.get(usize::from(label)).map(|label| label.paint) {
-            Some(Paint::Fixed(color)) => color,
+    /// The text and background colors of a label.
+    pub fn colors(&self, label: u8, theme: &Theme) -> (Color, Color) {
+        let bg = match self.labels.get(usize::from(label)).map(|label| label.paint) {
+            // The text color of the theme only suits the backgrounds of the theme
+            Some(Paint::Fixed(color)) => return (readable_on(color), color),
             Some(Paint::Kind(Kind::Todo)) | None => theme.label_todo_bg,
             Some(Paint::Kind(Kind::Fixme)) => theme.label_fixme_bg,
             Some(Paint::Kind(Kind::Note)) => theme.label_note_bg,
             Some(Paint::Kind(Kind::Muted)) => theme.label_muted_bg,
-        }
+        };
+        (theme.label_fg, bg)
     }
 
     /// The label whose word ends `text`, as its index.
@@ -168,6 +170,21 @@ impl LabelSet {
     }
 }
 
+/// Black or white, whichever is easier to read on `bg`.
+fn readable_on(bg: Color) -> Color {
+    let black = Color::Rgb { r: 0, g: 0, b: 0 };
+    let white = Color::Rgb {
+        r: 255,
+        g: 255,
+        b: 255,
+    };
+    if contrast(black, bg) >= contrast(white, bg) {
+        black
+    } else {
+        white
+    }
+}
+
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '-' || c == '_'
 }
@@ -182,6 +199,8 @@ fn parse_paint(name: &str) -> Option<Paint> {
         Some((_, kind)) => Some(Paint::Kind(*kind)),
         None => name
             .strip_prefix('#')
+            // `parse_hex_color()` takes a `#` of its own
+            .filter(|hex| !hex.starts_with('#'))
             .and_then(parse_hex_color)
             .map(Paint::Fixed),
     }
@@ -336,12 +355,23 @@ mod tests {
         let theme = Theme::dark();
         let bg = |word: &str| {
             let label = labels.labels.iter().position(|l| l.word == word).unwrap();
-            labels.bg(label as u8, &theme)
+            labels.colors(label as u8, &theme).1
         };
         assert_eq!(bg("TODO"), theme.label_note_bg);
         assert_eq!(bg("HACK"), theme.label_fixme_bg);
         assert_eq!(bg("BUG"), Color::Rgb { r: 255, g: 0, b: 0 });
         assert_eq!(bg("WONTFIX"), theme.label_muted_bg);
+    }
+
+    #[test]
+    fn own_colors_are_readable_in_every_theme() {
+        let (labels, _) = config("[labels]\nTODO = \"#ffff00\"\nFIXME = \"#000080\"");
+        for theme in [Theme::dark(), Theme::light()] {
+            for label in [0, 1] {
+                let (fg, bg) = labels.colors(label, &theme);
+                assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}");
+            }
+        }
     }
 
     #[test]
@@ -369,9 +399,9 @@ mod tests {
     #[test]
     fn bad_entries_warn_and_keep_the_rest() {
         let (labels, warnings) = config(
-            "[labels]\nHACK = \"fixme\"\nTODO = \"purple\"\nBUG = \"ff0000\"\nNOTE = true\n\"A B\" = \"todo\"\n\"\" = \"todo\"",
+            "[labels]\nHACK = \"fixme\"\nTODO = \"purple\"\nBUG = \"ff0000\"\nNOTE = true\nTWO = \"##ff0000\"\n\"A B\" = \"todo\"\n\"\" = \"todo\"",
         );
-        assert_eq!(warnings.len(), 5, "{warnings:?}");
+        assert_eq!(warnings.len(), 6, "{warnings:?}");
         assert!(warnings.iter().any(|w| w.starts_with("TODO: expected")));
         assert_eq!(
             found_with("TODO: a HACK: b BUG: c NOTE: d", &labels),

@@ -1082,8 +1082,9 @@ impl<'a> Renderer<'a> {
             style.link_url = Some(self.link_url.clone());
         }
         if let Some(label) = self.label {
-            style.fg = Some(self.theme.label_fg);
-            style.bg = Some(self.labels.bg(label, self.theme));
+            let (fg, bg) = self.labels.colors(label, self.theme);
+            style.fg = Some(fg);
+            style.bg = Some(bg);
             style.bold = true;
             style.dim = false;
             style.label = Some(label);
@@ -2431,8 +2432,8 @@ mod tests {
         for span in lines.iter().flat_map(|line| &line.spans) {
             match span.style.label {
                 Some(label) => {
-                    assert_eq!(span.style.bg, Some(options.labels.bg(label, &theme)));
-                    assert_eq!(span.style.fg, Some(theme.label_fg));
+                    let (fg, bg) = options.labels.colors(label, &theme);
+                    assert_eq!((span.style.fg, span.style.bg), (Some(fg), Some(bg)));
                     out.push_str(&format!("{{{}}}", span.text));
                 }
                 None => out.push_str(&span.text),

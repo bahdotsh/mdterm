@@ -209,6 +209,29 @@ pub(crate) fn parse_hex_color(value: &str) -> Option<Color> {
     Some(Color::Rgb { r, g, b })
 }
 
+/// The WCAG contrast ratio of two RGB colors, from 1 to 21. Normal text needs
+/// 4.5 to be readable.
+pub(crate) fn contrast(a: Color, b: Color) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn luminance(color: Color) -> f64 {
+    // Themes and labels only have RGB colors
+    let Color::Rgb { r, g, b } = color else {
+        return 0.0;
+    };
+    let [r, g, b] = [r, g, b].map(|channel| {
+        let c = f64::from(channel) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
 impl Theme {
     pub fn dark() -> Self {
         Self {
@@ -662,9 +685,9 @@ impl Theme {
                 b: 245,
             },
             label_todo_bg: Color::Rgb {
-                r: 223,
-                g: 142,
-                b: 29,
+                r: 149,
+                g: 95,
+                b: 19,
             },
             label_fixme_bg: Color::Rgb {
                 r: 210,
@@ -672,14 +695,14 @@ impl Theme {
                 b: 57,
             },
             label_note_bg: Color::Rgb {
-                r: 30,
-                g: 102,
-                b: 245,
+                r: 29,
+                g: 98,
+                b: 235,
             },
             label_muted_bg: Color::Rgb {
-                r: 124,
-                g: 127,
-                b: 147,
+                r: 104,
+                g: 107,
+                b: 123,
             },
 
             blockquote_bar: Color::Rgb {
@@ -971,6 +994,24 @@ mod tests {
         assert_eq!(bundled, SYNTECT_THEMES);
     }
 
+    fn assert_labels_are_readable(theme: &Theme, name: &str) {
+        for (kind, bg) in [
+            ("todo", theme.label_todo_bg),
+            ("fixme", theme.label_fixme_bg),
+            ("note", theme.label_note_bg),
+            ("muted", theme.label_muted_bg),
+        ] {
+            let ratio = contrast(theme.label_fg, bg);
+            assert!(ratio >= 4.5, "{name}: {kind} has a contrast of {ratio:.2}");
+        }
+    }
+
+    #[test]
+    fn labels_are_readable_in_the_built_in_themes() {
+        assert_labels_are_readable(&Theme::dark(), "dark");
+        assert_labels_are_readable(&Theme::light(), "light");
+    }
+
     #[test]
     fn sample_themes_load_without_warnings() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("themes");
@@ -978,8 +1019,9 @@ mod tests {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             let contents = std::fs::read_to_string(&path).unwrap();
-            let (_, warnings) = Theme::dark().with_overrides(&contents);
+            let (theme, warnings) = Theme::dark().with_overrides(&contents);
             assert!(warnings.is_empty(), "{}: {warnings:?}", path.display());
+            assert_labels_are_readable(&theme, &path.display().to_string());
             count += 1;
         }
         assert!(count > 0);

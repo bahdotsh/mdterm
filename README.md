@@ -213,7 +213,7 @@ TODO = "note"       # another kind for a built-in word
 LATER = false       # no longer a label
 ```
 
-- The kinds are `todo`, `fixme`, `note` and `muted`. Their colors come from the theme, as `label_todo_bg`, `label_fixme_bg`, `label_note_bg` and `label_muted_bg`, with `label_fg` for the text. A color of your own needs the leading `#` and is the same in every theme.
+- The kinds are `todo`, `fixme`, `note` and `muted`. Their colors come from the theme, as `label_todo_bg`, `label_fixme_bg`, `label_note_bg` and `label_muted_bg`, with `label_fg` for the text. A color of your own needs the leading `#` and is the same in every theme; its text is black or white, whichever is easier to read.
 - A word must be written exactly as in the table, upper case included, with the colon right after it: `todo:`, `TODO` and `TODO :` are not labels. Neither is a word that is the end of a longer one, like `MYTODO:`.
 - A word can have letters, digits, `-` and `_`.
 - Code, URLs and the alternative text of images have no labels.
