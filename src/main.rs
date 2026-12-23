@@ -1,5 +1,6 @@
 mod ansi;
 mod config;
+mod definition;
 mod diagram;
 mod export;
 mod file_picker;

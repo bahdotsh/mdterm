@@ -20,11 +20,12 @@ cargo test               # run tests
 
 ## Architecture
 
-Sixteen source files in `src/`:
+Seventeen source files in `src/`:
 
 - **main.rs** — Entry point. Uses `clap` for CLI arg parsing, handles stdin/file input, dispatches to viewer (TTY), piped output, or HTML export.
 - **markdown.rs** — Stateful markdown renderer. Processes `pulldown-cmark` events into `(Vec<Line>, DocumentInfo)`. Handles syntax highlighting, math rendering (LaTeX→Unicode), image placeholders, line numbers, mermaid diagram rendering, and metadata tracking (headings, code blocks, slide breaks).
 - **highlight.rs** — Finds `==highlight==` delimiter pairs in the parsed events, as pulldown-cmark doesn't support them. The renderer turns them into a background color.
+- **definition.rs** — Guards the definition lists of pulldown-cmark, which takes any line starting with `:` as a definition. `mask()` swaps the colons without whitespace after them (`:::note`, `:emoji:`) for a one-byte placeholder before parsing; `unmask()` puts them back into the events, so event text must be read only after it.
 - **ansi.rs** — ANSI escape sequences in the source. `strip()` takes them out before parsing and records where SGR sequences change colors and attributes; the renderer applies those by source offset. Offsets that go back to the file (task checkboxes) are mapped with `original_offset()`.
 - **style.rs** — Data types (`Style`, `StyledSpan`, `Line`, `LineMeta`, `DocumentInfo`) and word-wrapping logic. `LineMeta` tracks heading/code-block/slide metadata through wrapping. Tables and diagrams (`Line::is_grid()`) are never wrapped with `Overflow::Scroll`, which the viewer uses to scroll them sideways; piped and HTML output use `Overflow::Fit`.
 - **viewer.rs** — Interactive TUI with multiple view modes (Normal, Search, TOC, LinkPicker, FuzzyHeading, FilePicker, Help). Supports slide mode, auto-reload on file changes (via notify crate), multi-file switching, clipboard operations, regex search, overlay panels, and image rendering. Lines from wide tables and diagrams are longer than the display: `render_frame()` draws the part at `h_shift()`, and mouse columns are mapped back with it.
@@ -43,7 +44,7 @@ Sixteen source files in `src/`:
 
 ## Key Dependencies
 
-- **pulldown-cmark 0.11** — CommonMark parser (events/AST, math support)
+- **pulldown-cmark 0.13** — CommonMark parser (events/AST, math and definition list support)
 - **crossterm 0.28** — Terminal control (raw mode, colors, events)
 - **syntect 5** — Syntax highlighting for code blocks
 - **clap 4** — CLI argument parsing

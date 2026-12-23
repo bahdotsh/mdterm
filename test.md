@@ -172,6 +172,17 @@ graph TD
 - [x] Math rendering (LaTeX to Unicode)
 - [ ] Even more features to come!
 
+### Definition Lists
+
+Terminal
+:   A program that shows text and sends key presses.
+:   The end of a railway line.
+
+Markdown
+CommonMark
+: Terms can share a definition, which can hold *any* `inline` style
+  - and other blocks
+
 ## Checkboxes
 
 - [x] Buy groceries

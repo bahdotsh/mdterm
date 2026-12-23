@@ -9,6 +9,7 @@ use syntect::util::LinesWithEndings;
 use unicode_width::UnicodeWidthStr;
 
 use crate::ansi::{self, Sgr};
+use crate::definition;
 use crate::diagram;
 use crate::highlight::{self, Marker};
 use crate::style::{
@@ -54,12 +55,20 @@ struct Renderer<'a> {
     list_stack: Vec<ListKind>,
     item_has_nested_list: bool,
     list_id: usize,
-    /// Text column of each open list item, innermost last
+    /// Text column of each open list item or definition, innermost last
     item_hangs: Vec<usize>,
     /// The marker of the innermost item is in `current_spans`, not flushed yet
     item_marker_pending: bool,
-    /// Number of list items open around the current blockquote
+    /// Number of list items and definitions open around the current blockquote
     blockquote_item_depth: usize,
+
+    // Definition list state
+    in_definition_term: bool,
+    /// The next term is the first one of its list
+    first_term: bool,
+    /// Text column of each open definition and the number of lists around it,
+    /// innermost last
+    definitions: Vec<(usize, usize)>,
 
     // Task list state
     source: &'a str,
@@ -140,6 +149,9 @@ impl<'a> Renderer<'a> {
             item_hangs: Vec::new(),
             item_marker_pending: false,
             blockquote_item_depth: 0,
+            in_definition_term: false,
+            first_term: false,
+            definitions: Vec::new(),
             source,
             current_task_checked: None,
             current_task_bracket_pos: None,
@@ -197,7 +209,7 @@ impl<'a> Renderer<'a> {
             }
         }
 
-        if self.bold {
+        if self.bold || self.in_definition_term {
             style.bold = true;
         }
         if self.italic {
@@ -357,13 +369,11 @@ impl<'a> Renderer<'a> {
                 });
             }
             // Text after the first line of a list item (a hard break or another
-            // paragraph) lines up with the text after the marker. A blockquote
-            // inside the item has its own bar at the left margin instead.
+            // paragraph) lines up with the text after the marker.
             let has_marker = std::mem::take(&mut self.item_marker_pending);
-            let in_item = !self.in_blockquote || self.item_hangs.len() > self.blockquote_item_depth;
             let hang = match self.item_hangs.last() {
-                Some(&hang) if has_marker || in_item => hang,
-                _ => 0,
+                Some(&hang) if has_marker => hang,
+                _ => self.text_column(),
             };
             if hang > 0 && !has_marker {
                 spans.push(StyledSpan::indent(hang));
@@ -376,6 +386,15 @@ impl<'a> Renderer<'a> {
                 ..Default::default()
             });
         }
+    }
+
+    /// Column where a line without a marker starts. A blockquote inside a list
+    /// item has its own bar at the left margin instead of lining up with it.
+    fn text_column(&self) -> usize {
+        if self.in_blockquote && self.item_hangs.len() <= self.blockquote_item_depth {
+            return 0;
+        }
+        self.item_hangs.last().copied().unwrap_or(0)
     }
 
     fn push_empty_line(&mut self) {
@@ -1029,6 +1048,20 @@ impl<'a> Renderer<'a> {
 
     fn process(&mut self, event: Event, source_range: std::ops::Range<usize>) {
         self.advance_ansi(source_range.start);
+
+        // A tight definition has no paragraph events to end the text, or the
+        // marker, in front of a block that emits its own lines
+        let is_block = matches!(
+            event,
+            Event::Rule
+                | Event::Start(
+                    Tag::Heading { .. } | Tag::BlockQuote(_) | Tag::CodeBlock(_) | Tag::Table(_)
+                )
+        );
+        if is_block && !self.definitions.is_empty() {
+            self.flush_line();
+        }
+
         match event {
             Event::Start(Tag::Paragraph) => {}
             Event::End(TagEnd::Paragraph) => {
@@ -1160,7 +1193,7 @@ impl<'a> Renderer<'a> {
                 self.in_blockquote = true;
                 self.blockquote_item_depth = self.item_hangs.len();
             }
-            Event::End(TagEnd::BlockQuote) => {
+            Event::End(TagEnd::BlockQuote(_)) => {
                 self.in_blockquote = false;
                 // Remove trailing bar-only empty line left by paragraph end
                 if let Some(last) = self.lines.last() {
@@ -1214,8 +1247,10 @@ impl<'a> Renderer<'a> {
 
             Event::Start(Tag::Item) => {
                 self.item_has_nested_list = false;
-                let depth = self.list_stack.len().saturating_sub(1);
-                let indent = "    ".repeat(depth);
+                // Lists inside a definition are indented from its text
+                let (column, outer_lists) = self.definitions.last().copied().unwrap_or((0, 0));
+                let depth = self.list_stack.len().saturating_sub(outer_lists + 1);
+                let indent = " ".repeat(column + 4 * depth);
                 let bullet = match self.list_stack.last_mut() {
                     Some(ListKind::Unordered) => format!("{}  • ", indent),
                     Some(ListKind::Ordered(n)) => {
@@ -1253,6 +1288,54 @@ impl<'a> Renderer<'a> {
                 if self.list_stack.len() <= 1 && self.item_has_nested_list {
                     self.push_empty_line();
                 }
+            }
+
+            Event::Start(Tag::DefinitionList) => {
+                // Unless it starts right after a marker, next to which it goes
+                let width: usize = self
+                    .current_spans
+                    .iter()
+                    .map(|s| UnicodeWidthStr::width(s.text.as_str()))
+                    .sum();
+                if !self.item_marker_pending || self.item_hangs.last() != Some(&width) {
+                    self.flush_line();
+                }
+                self.first_term = true;
+            }
+            Event::End(TagEnd::DefinitionList) => {
+                if self.item_hangs.is_empty() {
+                    self.push_empty_line();
+                }
+            }
+            Event::Start(Tag::DefinitionListTitle) => {
+                // Tight lists have no other space between their entries
+                if !std::mem::take(&mut self.first_term) {
+                    self.push_empty_line();
+                }
+                self.in_definition_term = true;
+            }
+            Event::End(TagEnd::DefinitionListTitle) => {
+                self.flush_line();
+                self.in_definition_term = false;
+            }
+            Event::Start(Tag::DefinitionListDefinition) => {
+                let marker = format!("{}  : ", " ".repeat(self.text_column()));
+                let column = marker.len();
+                self.item_hangs.push(column);
+                self.definitions.push((column, self.list_stack.len()));
+                self.item_marker_pending = true;
+                self.push_span(
+                    &marker,
+                    Style {
+                        fg: Some(self.theme.bullet),
+                        ..Default::default()
+                    },
+                );
+            }
+            Event::End(TagEnd::DefinitionListDefinition) => {
+                self.flush_line();
+                self.item_hangs.pop();
+                self.definitions.pop();
             }
 
             Event::Start(Tag::Link { dest_url, .. }) => {
@@ -1400,6 +1483,9 @@ impl<'a> Renderer<'a> {
                     self.push_span("`", tick_style);
                 }
             }
+
+            // Several terms can share a definition, each on a line of its own
+            Event::SoftBreak if self.in_definition_term && !self.in_image => self.flush_line(),
 
             Event::SoftBreak => {
                 let style = self.current_style();
@@ -2090,10 +2176,21 @@ pub fn render_with(
 
     let body_start = process_frontmatter(&mut renderer, input, options);
 
+    let body = &input[body_start..];
+    let masked = definition::mask(body);
+    options.set(Options::ENABLE_DEFINITION_LIST, masked.is_some());
+
     // The renderer indexes into the whole source
-    let events: Vec<_> = Parser::new_ext(&input[body_start..], options)
+    let events: Vec<_> = Parser::new_ext(masked.as_deref().unwrap_or(body), options)
         .into_offset_iter()
-        .map(|(event, range)| (event, range.start + body_start..range.end + body_start))
+        .map(|(event, range)| {
+            let range = range.start + body_start..range.end + body_start;
+            let event = match masked {
+                Some(_) => definition::unmask(event),
+                None => event,
+            };
+            (event, range)
+        })
         .collect();
 
     renderer.highlight_markers = highlight::find_markers(input, &events)
@@ -2867,6 +2964,86 @@ mod tests {
                 "ff gg hh ii"
             ]
         );
+    }
+
+    // ── Definition lists ────────────────────────────────────────────────────
+
+    #[test]
+    fn definition_lists_indent_definitions_below_their_term() {
+        for (input, expected) in [
+            (
+                "Term\n: aaaa bbbb cccc\n: dd\n\nNext\n:   ee",
+                vec![
+                    "Term",
+                    "  : aaaa bbbb",
+                    "    cccc",
+                    "  : dd",
+                    "",
+                    "Next",
+                    "  : ee",
+                ],
+            ),
+            // Several terms, and a lazy continuation line
+            ("A\nB\n: c\nd\n\ne", vec!["A", "B", "  : c d", "", "e"]),
+            (
+                "A\n\n: b\n\n  c\n\nd",
+                vec!["A", "  : b", "", "    c", "", "d"],
+            ),
+        ] {
+            assert_eq!(wrapped_text(input, 14), expected, "{input:?}");
+        }
+
+        let (lines, _) = render_test("Term *x*\n: def");
+        assert!(style_of(&lines, "Term ").bold);
+        assert!(style_of(&lines, "x").bold);
+        assert!(!style_of(&lines, "def").bold);
+    }
+
+    #[test]
+    fn definition_lists_nest_with_other_blocks() {
+        for (input, expected) in [
+            (
+                "- a\n  : b\n    1. c\n       - d",
+                vec!["  • a", "      : b", "          1. c", "              • d"],
+            ),
+            ("A\n: b\n  : c", vec!["A", "  : b", "      : c"]),
+            ("> A\n> : b", vec!["  ┃ A", "  ┃   : b"]),
+            (
+                "- a\n\n  > B\n  > : c",
+                vec!["  • a", "", "  ┃ B", "  ┃   : c"],
+            ),
+            ("A\n: b\n  > c", vec!["A", "  : b", "  ┃ c"]),
+        ] {
+            assert_eq!(wrapped_text(input, 40), expected, "{input:?}");
+        }
+
+        // The text of a tight definition stays in front of a code block
+        let text = wrapped_text("A\n: b\n  ```\n  c\n  ```", 60);
+        assert_eq!(text[1], "  : b");
+        assert!(text[3].contains("│ c"), "{text:?}");
+    }
+
+    #[test]
+    fn colons_without_a_space_are_not_definitions() {
+        for (input, expected) in [
+            (":::note\na\n:::", ":::note a :::"),
+            ("a\n:tada: b", "a :tada: b"),
+            ("> a\n> :b", "  ┃ a :b"),
+            ("`a\n:b`", "`a :b`"),
+            ("$a\n:b$", "a\n:b"),
+            ("a\x01\n: b", "a\x01 : b"),
+        ] {
+            assert_eq!(wrapped_text(input, 40), [expected], "{input:?}");
+        }
+        assert_eq!(highlighted("a\n:==b=="), "a :[b]");
+
+        let (_, info) = render_test("```\na\n:b\n: c\n```");
+        assert_eq!(info.code_blocks[0].content, "a\n:b\n: c\n");
+
+        // Alignment rows of tables start with a colon, too
+        let (lines, _) = render_test("a | b\n:-:|---\n:c | d");
+        assert!(matches!(lines[0].meta, LineMeta::Table));
+        assert!(line_text(&lines[3]).contains(":c"));
     }
 
     #[test]
