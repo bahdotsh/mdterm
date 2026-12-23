@@ -8,7 +8,7 @@ A terminal-based Markdown viewer written in Rust. Renders Markdown files with sy
 |---|---|
 | ![Demo](screenshots/demo.png) | ![Light Theme](screenshots/light.png) |
 | ![Math Rendering](screenshots/math.png) | ![Mermaid Diagrams](screenshots/mermaid.png) |
-| ![Search](screenshots/search.png) | |
+| ![Search](screenshots/search.png) | ![File Picker](screenshots/file-picker.png) |
 
 ## Features
 
@@ -19,6 +19,7 @@ A terminal-based Markdown viewer written in Rust. Renders Markdown files with sy
 - **Clickable links** — OSC 8 hyperlinks in supporting terminals
 - **In-document search** — `/` to search with regex support, `n`/`N` to jump between matches
 - **Table of contents** — Press `o` to browse and jump to any heading
+- **File picker** — Start in a directory, search all nested Markdown files, and reopen it with `p`
 - **Fuzzy heading search** — Press `:` to filter headings by name
 - **Heading jumps** — `[` / `]` to jump between sections
 - **Local file links** — Click or select relative markdown links to navigate between files, with `Backspace` to go back
@@ -26,6 +27,7 @@ A terminal-based Markdown viewer written in Rust. Renders Markdown files with sy
 - **Click-to-copy** — Click any heading section, list, or code block to copy it; `Y` copies full document, `c` copies nearest code block
 - **Mermaid diagrams** — Visual rendering of flowcharts/graphs in the terminal with box-drawing characters
 - **Math rendering** — LaTeX to Unicode: `$\alpha + \beta$` renders as `α + β`
+- **Frontmatter** — YAML (`---`) and TOML (`+++`) blocks at the top of a file render as colored keys and values. A file whose first line is a `---` rule or slide separator needs a blank line after it, or the text up to the next `---` is read as frontmatter
 - **Slide mode** — `--slides` treats `---` as slide separators for terminal presentations
 - **Auto-reload** — Automatically detects file changes and reloads (via inotify/FSEvents/kqueue)
 - **Stdin support** — Pipe markdown from any command: `curl ... | mdterm`
@@ -49,7 +51,9 @@ cargo install --path .
 ## Usage
 
 ```bash
+mdterm                              # pick a Markdown file from the current directory
 mdterm README.md                    # view a file
+mdterm docs/                        # pick a Markdown file from a directory
 mdterm a.md b.md                    # multiple files (Tab to switch)
 mdterm data.json                    # view a JSON file
 cat README.md | mdterm              # read from stdin
@@ -96,18 +100,38 @@ mdterm README.md | less -R
 | Key | Action |
 |-----|--------|
 | `o` | Table of contents overlay |
+| `p` | File picker |
 | `:` | Fuzzy heading search |
 | `f` | Link picker (open URLs / follow local links) |
 | `t` | Toggle dark/light theme |
 | `l` | Toggle line numbers in code blocks |
+| Drag | Select text; copies to clipboard on release (`Esc` clears the highlight) |
 | Click heading | Copy heading section to clipboard |
 | Click list | Copy entire list to clipboard |
 | Click code block | Copy code block to clipboard |
 | `Y` | Copy entire document to clipboard |
 | `c` | Copy nearest code block to clipboard |
+| `m` | Toggle mouse capture (hand the mouse back to the terminal) |
 | `Tab` / `Shift+Tab` | Switch between files |
 | `h` / `?` / `F1` | Help screen |
 | `q` / `Ctrl+C` | Quit |
+
+### File Picker
+
+When launched without file arguments, mdterm opens a file picker rooted at the current directory. Passing a directory path opens the picker at that directory. Type to search across all nested `.md` and `.markdown` paths; the query is matched as a fuzzy subsequence, so a path like `hello/world/a.md` can be found with `hellrlda.md`.
+
+The directory is scanned in the background. Hidden directories (except `.github`), `node_modules` and Cargo `target` directories are skipped, and the scan stops at 50,000 files or 200,000 directories.
+
+| Key | Action |
+|-----|--------|
+| Type text | Search Markdown files |
+| `Up` / `Down`, `Ctrl+P` / `Ctrl+N` | Select previous / next file |
+| `Page Up` / `Page Down` | Move by page |
+| `Home` / `End` | Jump to first / last result |
+| `Enter` | Open selected file |
+| `Ctrl+U` | Clear search |
+| `F5` | Refresh file list |
+| `Esc` | Close picker, or quit if no file is open yet |
 
 ### Slide Mode (`--slides`)
 
@@ -126,9 +150,29 @@ Create `~/.config/mdterm/config.toml`:
 theme = "dark"          # "dark" or "light"
 line_numbers = false     # show line numbers in code blocks
 width = 0               # display width (0 = auto)
+# theme_dark = "github-dark"    # custom theme file for dark mode
+# theme_light = "github-light"  # custom theme file for light mode
 ```
 
 CLI flags override config file settings.
+
+The config directory is `$XDG_CONFIG_HOME/mdterm` if `XDG_CONFIG_HOME` is set. Otherwise it is `~/.config/mdterm` on Linux, `~/Library/Application Support/mdterm` on macOS and `%APPDATA%\mdterm` on Windows.
+
+### Custom Themes
+
+`theme_dark` and `theme_light` name a file in the `themes` folder of the config directory, without the `.toml` extension. For example, `theme_dark = "dracula"` loads `themes/dracula.toml`. Ready-made themes are in this repository's [`themes`](themes) folder; copy the ones you want into place.
+
+A theme file sets colors as 6-digit hex values, with an optional leading `#`:
+
+```toml
+bg = "#282a36"
+h1 = "#ff79c6"
+syntect_theme = "base16-mocha.dark"  # syntax highlighting in code blocks
+```
+
+Any key you leave out keeps its built-in color. See a sample theme for all color keys. `syntect_theme` accepts `InspiredGitHub`, `Solarized (dark)`, `Solarized (light)`, `base16-eighties.dark`, `base16-mocha.dark`, `base16-ocean.dark` or `base16-ocean.light`.
+
+Unreadable files, unknown keys and invalid values are reported on stderr, and the built-in colors are used in their place.
 
 ## CLI Reference
 
@@ -136,7 +180,7 @@ CLI flags override config file settings.
 mdterm [OPTIONS] [FILES]...
 
 Arguments:
-  [FILES]...               Markdown file(s) to view
+  [FILES]...               Markdown file(s) to view, or a directory to pick from
 
 Options:
   -T, --theme <THEME>      Theme: dark or light

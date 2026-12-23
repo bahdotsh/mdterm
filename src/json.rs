@@ -142,6 +142,7 @@ fn make_kv_line(theme: &Theme, key: &str, value: &Value, depth: usize, align_wid
     Line {
         spans,
         meta: LineMeta::None,
+        ..Default::default()
     }
 }
 
@@ -161,6 +162,7 @@ fn make_bullet_line(theme: &Theme, value: &Value, depth: usize) -> Line {
             make_value_span(theme, value),
         ],
         meta: LineMeta::None,
+        ..Default::default()
     }
 }
 
@@ -176,6 +178,7 @@ fn make_indexed_value_line(theme: &Theme, index: usize, value: &Value, depth: us
             make_value_span(theme, value),
         ],
         meta: LineMeta::None,
+        ..Default::default()
     }
 }
 
@@ -191,6 +194,7 @@ fn make_indented_value_line(theme: &Theme, value: &Value, depth: usize) -> Line 
             make_value_span(theme, value),
         ],
         meta: LineMeta::None,
+        ..Default::default()
     }
 }
 
@@ -271,15 +275,16 @@ fn build_table_lines(theme: &Theme, arr: &[Value], indent: &str, available: usiz
     lines.push(Line {
         spans: vec![StyledSpan {
             text: format!("{}┌─{}─┐", indent, top),
-            style: style_fg(bc),
+            style: frame_fg(bc),
         }],
         meta: LineMeta::None,
+        ..Default::default()
     });
 
     // Header row
     let mut hdr = vec![StyledSpan {
         text: format!("{}│ ", indent),
-        style: style_fg(bc),
+        style: frame_fg(bc),
     }];
     for (ci, h) in headers.iter().enumerate() {
         hdr.push(StyledSpan {
@@ -291,19 +296,26 @@ fn build_table_lines(theme: &Theme, arr: &[Value], indent: &str, available: usiz
             },
         });
         if ci < headers.len() - 1 {
+            // The space before the rule stays content, so copied cells do
+            // not run together.
             hdr.push(StyledSpan {
-                text: " │ ".to_string(),
-                style: style_fg(bc),
+                text: " ".to_string(),
+                style: Style::default(),
+            });
+            hdr.push(StyledSpan {
+                text: "│ ".to_string(),
+                style: frame_fg(bc),
             });
         }
     }
     hdr.push(StyledSpan {
         text: " │".to_string(),
-        style: style_fg(bc),
+        style: frame_fg(bc),
     });
     lines.push(Line {
         spans: hdr,
         meta: LineMeta::None,
+        ..Default::default()
     });
 
     // Header separator
@@ -315,16 +327,17 @@ fn build_table_lines(theme: &Theme, arr: &[Value], indent: &str, available: usiz
     lines.push(Line {
         spans: vec![StyledSpan {
             text: format!("{}├─{}─┤", indent, sep),
-            style: style_fg(bc),
+            style: frame_fg(bc),
         }],
         meta: LineMeta::None,
+        ..Default::default()
     });
 
     // Data rows
     for row in &rows {
         let mut spans = vec![StyledSpan {
             text: format!("{}│ ", indent),
-            style: style_fg(bc),
+            style: frame_fg(bc),
         }];
         for (ci, (text, cell_type)) in row.iter().enumerate() {
             let fg = cell_type.color(theme);
@@ -333,19 +346,26 @@ fn build_table_lines(theme: &Theme, arr: &[Value], indent: &str, available: usiz
                 style: style_fg(fg),
             });
             if ci < row.len() - 1 {
+                // The space before the rule stays content, so copied cells do
+                // not run together.
                 spans.push(StyledSpan {
-                    text: " │ ".to_string(),
-                    style: style_fg(bc),
+                    text: " ".to_string(),
+                    style: Style::default(),
+                });
+                spans.push(StyledSpan {
+                    text: "│ ".to_string(),
+                    style: frame_fg(bc),
                 });
             }
         }
         spans.push(StyledSpan {
             text: " │".to_string(),
-            style: style_fg(bc),
+            style: frame_fg(bc),
         });
         lines.push(Line {
             spans,
             meta: LineMeta::None,
+            ..Default::default()
         });
     }
 
@@ -358,9 +378,10 @@ fn build_table_lines(theme: &Theme, arr: &[Value], indent: &str, available: usiz
     lines.push(Line {
         spans: vec![StyledSpan {
             text: format!("{}└─{}─┘", indent, bot),
-            style: style_fg(bc),
+            style: frame_fg(bc),
         }],
         meta: LineMeta::None,
+        ..Default::default()
     });
 
     lines
@@ -667,7 +688,7 @@ impl<'a> JsonRenderer<'a> {
             self.push_line(
                 vec![StyledSpan {
                     text: "\u{2500}".repeat(sep_w),
-                    style: style_fg(self.theme.heading_separator),
+                    style: frame_fg(self.theme.heading_separator),
                 }],
                 LineMeta::None,
             );
@@ -726,6 +747,7 @@ impl<'a> JsonRenderer<'a> {
         self.lines.push(Line {
             spans: vec![],
             meta: LineMeta::None,
+            ..Default::default()
         });
     }
 
@@ -751,6 +773,7 @@ impl<'a> JsonRenderer<'a> {
                 style: style_fg(self.theme.json_bracket),
             }],
             meta: LineMeta::None,
+            ..Default::default()
         });
     }
 
@@ -772,6 +795,7 @@ impl<'a> JsonRenderer<'a> {
                 },
             ],
             meta: LineMeta::None,
+            ..Default::default()
         });
     }
 
@@ -781,7 +805,11 @@ impl<'a> JsonRenderer<'a> {
     }
 
     fn push_line(&mut self, spans: Vec<StyledSpan>, meta: LineMeta) {
-        self.lines.push(Line { spans, meta });
+        self.lines.push(Line {
+            spans,
+            meta,
+            ..Default::default()
+        });
     }
 }
 
@@ -958,7 +986,7 @@ impl<'a> CardRenderer<'a> {
         self.push_line_raw(
             vec![StyledSpan {
                 text: format!("  \u{256d}{}\u{256e}", "\u{2500}".repeat(w - 2)),
-                style: style_fg(bc),
+                style: frame_fg(bc),
             }],
             LineMeta::None,
         );
@@ -977,16 +1005,24 @@ impl<'a> CardRenderer<'a> {
         for i in start..self.lines.len() {
             let dw = self.lines[i].display_width();
             let padding = content_area.saturating_sub(dw);
+            if self.lines[i].spans.is_empty() {
+                // Zero-width content, so a copy keeps the blank row instead of
+                // dropping it as pure frame.
+                self.lines[i].spans.push(StyledSpan {
+                    text: String::new(),
+                    style: Style::default(),
+                });
+            }
             self.lines[i].spans.insert(
                 0,
                 StyledSpan {
                     text: "  \u{2502}  ".to_string(),
-                    style: style_fg(bc),
+                    style: frame_fg(bc),
                 },
             );
             self.lines[i].spans.push(StyledSpan {
                 text: format!("{}\u{2502}", " ".repeat(padding)),
-                style: style_fg(bc),
+                style: frame_fg(bc),
             });
         }
 
@@ -994,7 +1030,7 @@ impl<'a> CardRenderer<'a> {
         self.push_line_raw(
             vec![StyledSpan {
                 text: format!("  \u{2570}{}\u{256f}", "\u{2500}".repeat(w - 2)),
-                style: style_fg(bc),
+                style: frame_fg(bc),
             }],
             LineMeta::None,
         );
@@ -1002,12 +1038,20 @@ impl<'a> CardRenderer<'a> {
 
     /// Push a line directly (not subject to card wrapping).
     fn push_line_raw(&mut self, spans: Vec<StyledSpan>, meta: LineMeta) {
-        self.lines.push(Line { spans, meta });
+        self.lines.push(Line {
+            spans,
+            meta,
+            ..Default::default()
+        });
     }
 
     /// Push a content line (will be wrapped by close_card).
     fn push_line(&mut self, spans: Vec<StyledSpan>, meta: LineMeta) {
-        self.lines.push(Line { spans, meta });
+        self.lines.push(Line {
+            spans,
+            meta,
+            ..Default::default()
+        });
     }
 
     // ── root rendering ────────────────────────────────────────
@@ -1287,6 +1331,14 @@ fn style_fg(color: Color) -> Style {
     Style {
         fg: Some(color),
         ..Default::default()
+    }
+}
+
+/// Like `style_fg`, for borders: drawn, but left out of copied text.
+fn frame_fg(color: Color) -> Style {
+    Style {
+        fg: Some(color),
+        ..Style::frame()
     }
 }
 
@@ -2144,6 +2196,7 @@ pub fn render_diagram(
         lines.push(Line {
             spans: clipped,
             meta: LineMeta::None,
+            ..Default::default()
         });
     }
 
