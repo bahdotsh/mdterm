@@ -20,7 +20,7 @@ cargo test               # run tests
 
 ## Architecture
 
-Twelve source files in `src/`:
+Thirteen source files in `src/`:
 
 - **main.rs** — Entry point. Uses `clap` for CLI arg parsing, handles stdin/file input, dispatches to viewer (TTY), piped output, or HTML export.
 - **markdown.rs** — Stateful markdown renderer. Processes `pulldown-cmark` events into `(Vec<Line>, DocumentInfo)`. Handles syntax highlighting, math rendering (LaTeX→Unicode), image placeholders, line numbers, mermaid diagram rendering, and metadata tracking (headings, code blocks, slide breaks).
@@ -28,6 +28,7 @@ Twelve source files in `src/`:
 - **viewer.rs** — Interactive TUI with multiple view modes (Normal, Search, TOC, LinkPicker, FuzzyHeading, FilePicker, Help). Supports slide mode, auto-reload on file changes (via notify crate), multi-file switching, clipboard operations, regex search, overlay panels, and image rendering.
 - **file_picker.rs** — File picker model. Discovers Markdown files on a background thread (streamed over `mpsc`, drained by `poll()` on each event-loop tick), scores them with fuzzy subsequence matching, and tracks selection. Also converts paths for display (sanitized) and for opening (exact).
 - **picker_overlay.rs** — Draws the file picker overlay.
+- **screen.rs** — Frame output. `render_frame()` draws a complete frame into memory; `Screen::present()` replays it onto a cell grid and writes only the cells that changed since the last frame, so terminals without synchronized output don't flicker. Frames with image escapes (Kitty, iTerm2, Sixel, Terminology) are sent as is.
 - **theme.rs** — Two complete themes (dark/light) with 50+ color fields including overlay, math, image, and line number colors. `with_overrides()` applies a user theme file on top; new color fields must also be listed in `color_fields!`.
 - **config.rs** — Loads `~/.config/mdterm/config.toml` for persistent settings (theme, line_numbers, width, theme_dark, theme_light) and reads custom theme files from the `themes/` folder next to it.
 - **export.rs** — HTML export with inline CSS matching the current theme.

@@ -12,8 +12,7 @@ use crossterm::{
     execute, queue,
     style::{Attribute, Color, Print, SetAttribute, SetBackgroundColor, SetForegroundColor},
     terminal::{
-        BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
-        disable_raw_mode, enable_raw_mode, size,
+        EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size,
     },
 };
 
@@ -21,6 +20,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::file_picker::{FilePickerState, listed_path, openable_path, sanitize_for_terminal};
 use crate::markdown::SyntectRes;
+use crate::screen::Screen;
 use crate::style::{DocumentInfo, Line, LineMeta, Style, StyledSpan, wrap_lines};
 use crate::theme::Theme;
 
@@ -68,7 +68,11 @@ pub fn run(opts: ViewerOptions) -> io::Result<()> {
         }
 
         if state.dirty {
-            render_frame(&mut stdout, &mut state)?;
+            let mut frame = Vec::new();
+            render_frame(&mut frame, &mut state)?;
+            state
+                .screen
+                .present(&mut stdout, &frame, state.cols, state.rows)?;
             state.dirty = false;
         }
 
@@ -476,6 +480,9 @@ struct ViewerState {
     // Whether the display needs to be redrawn
     dirty: bool,
 
+    // What the terminal shows, so that a redraw only writes what changed
+    screen: Screen,
+
     // Whether mouse capture is currently enabled
     mouse_captured: bool,
 
@@ -589,6 +596,7 @@ impl ViewerState {
             pending_image_urls: std::collections::VecDeque::new(),
             fast_scrolling: false,
             dirty: true,
+            screen: Screen::default(),
             mouse_captured: true,
             cursor_on_clickable: false,
             selection: None,
@@ -1528,6 +1536,12 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
         Event::Key(ke) if ke.kind == KeyEventKind::Press => {
             if ke.code == KeyCode::Char('c') && ke.modifiers.contains(KeyModifiers::CONTROL) {
                 return true;
+            }
+            // Repaint from scratch, in case another program wrote to the terminal
+            if ke.code == KeyCode::Char('l') && ke.modifiers.contains(KeyModifiers::CONTROL) {
+                state.screen.invalidate();
+                state.dirty = true;
+                return false;
             }
             if is_help_toggle(
                 ke.code,
@@ -2600,7 +2614,10 @@ fn heading_to_slug(text: &str) -> String {
 /// Open a URL externally, navigate to an anchor heading, open a local file, or block unsupported schemes.
 fn dispatch_link(state: &mut ViewerState, url: &str) {
     if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
-        match open::that(url) {
+        let opened = open::that(url);
+        // The opener may have written to the terminal
+        state.screen.invalidate();
+        match opened {
             Ok(_) => state.set_toast(format!("Opened: {}", url)),
             Err(e) => state.set_toast(format!("Failed to open: {}", e)),
         }
@@ -3138,15 +3155,13 @@ fn copy_to_clipboard(text: &str) -> io::Result<()> {
 
 // ── Rendering ───────────────────────────────────────────────────────────────
 
-fn render_frame(stdout: &mut io::Stdout, state: &mut ViewerState) -> io::Result<()> {
+/// Draws the complete screen. The result goes through `Screen::present`, which
+/// leaves out what is already on the terminal.
+fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<()> {
     let width = state.cols as usize;
     let viewport = state.viewport();
     let content_width = width.saturating_sub(4);
     let theme = &state.theme;
-
-    // Synchronized output: batch all writes so the terminal renders them atomically,
-    // preventing flicker when clearing image areas and re-rendering images on top.
-    queue!(stdout, BeginSynchronizedUpdate)?;
 
     // Clear stale Kitty image placements before redrawing, then upload any
     // pending images (transmitted once, placed cheaply per-frame).
@@ -3493,11 +3508,10 @@ fn render_frame(stdout: &mut io::Stdout, state: &mut ViewerState) -> io::Result<
         render_toast_overlay(stdout, state)?;
     }
 
-    queue!(stdout, EndSynchronizedUpdate)?;
-    stdout.flush()
+    Ok(())
 }
 
-fn render_status_bar(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result<()> {
+fn render_status_bar(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let width = state.cols as usize;
     let viewport = state.viewport();
     let theme = &state.theme;
@@ -3774,7 +3788,7 @@ fn render_status_bar(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result
 
 // ── Overlay rendering ───────────────────────────────────────────────────────
 
-fn render_toast_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result<()> {
+fn render_toast_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let Some((msg, _)) = state.toast.as_ref() else {
         return Ok(());
     };
@@ -3834,7 +3848,7 @@ fn render_toast_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> io::Res
     Ok(())
 }
 
-fn render_toc_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result<()> {
+fn render_toc_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let theme = &state.theme;
     let entries = &state.toc_entries;
     let width = state.cols as usize;
@@ -3991,7 +4005,7 @@ fn render_toc_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> io::Resul
     Ok(())
 }
 
-fn render_link_picker_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result<()> {
+fn render_link_picker_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let theme = &state.theme;
     let entries = &state.link_entries;
     let width = state.cols as usize;
@@ -4141,7 +4155,7 @@ fn render_link_picker_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> i
     Ok(())
 }
 
-fn render_fuzzy_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result<()> {
+fn render_fuzzy_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let theme = &state.theme;
     let width = state.cols as usize;
     let viewport = state.viewport();
@@ -4404,6 +4418,7 @@ pub(crate) fn help_sections() -> &'static [HelpSection] {
                 ("t", "Toggle dark / light theme"),
                 ("l", "Toggle line numbers"),
                 ("m", "Toggle mouse capture (native select)"),
+                ("Ctrl+l", "Redraw the screen"),
             ],
         },
         HelpSection {
@@ -4449,7 +4464,7 @@ pub(crate) fn help_box_dimensions(
     (key_col, desc_col, box_w, box_h, visible_rows)
 }
 
-fn render_help_overlay(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result<()> {
+fn render_help_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let theme = &state.theme;
     let width = state.cols as usize;
     let viewport = state.viewport();
@@ -4712,7 +4727,7 @@ fn apply_search_highlights(
 }
 
 fn write_span(
-    stdout: &mut io::Stdout,
+    stdout: &mut impl Write,
     span: &StyledSpan,
     restore_bg: Option<Color>,
 ) -> io::Result<()> {

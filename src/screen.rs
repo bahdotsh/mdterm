@@ -1,0 +1,528 @@
+//! Sends frames to the terminal as cell diffs.
+//!
+//! The viewer draws every frame in full, document first and overlays on top.
+//! Terminals without synchronized output (the Linux console, xterm, QTerminal,
+//! ...) show those intermediate states, which is visible as flicker. So a frame
+//! is drawn into memory, replayed onto a grid of cells, and only the cells that
+//! differ from the previous frame are written, each at most once.
+
+use std::io::{self, Write};
+use std::rc::Rc;
+
+use crossterm::{
+    cursor::MoveTo,
+    queue,
+    style::{Attribute, Color, Print, SetAttribute, SetBackgroundColor, SetForegroundColor},
+    terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
+};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+const TAB_STOP: usize = 8;
+
+/// What the terminal currently shows, as far as we know.
+#[derive(Default)]
+pub struct Screen {
+    /// `None` if unknown, in which case the next frame is written in full.
+    shown: Option<Grid>,
+}
+
+impl Screen {
+    /// Forgets what is on the terminal, so that the next frame repaints it all.
+    pub fn invalidate(&mut self) {
+        self.shown = None;
+    }
+
+    /// Brings the terminal from the previous frame to `frame`, a complete
+    /// drawing of a `cols` x `rows` screen.
+    pub fn present(
+        &mut self,
+        out: &mut impl Write,
+        frame: &[u8],
+        cols: u16,
+        rows: u16,
+    ) -> io::Result<()> {
+        let next = Grid::parse(frame, cols as usize, rows as usize);
+        let body = match &next {
+            Some(next) => {
+                let prev = self
+                    .shown
+                    .as_ref()
+                    .filter(|prev| (prev.cols, prev.rows) == (next.cols, next.rows));
+                next.diff(prev)?
+            }
+            // Image escapes can't be expressed as cells: send the frame as is.
+            None => frame.to_vec(),
+        };
+        // Unknown until the write has succeeded.
+        self.shown = None;
+        if !body.is_empty() {
+            // A single write, so that the terminal is unlikely to paint halfway.
+            let mut bytes = Vec::with_capacity(body.len() + 16);
+            queue!(bytes, BeginSynchronizedUpdate)?;
+            bytes.extend_from_slice(&body);
+            queue!(bytes, EndSynchronizedUpdate)?;
+            out.write_all(&bytes)?;
+            out.flush()?;
+        }
+        self.shown = next;
+        Ok(())
+    }
+}
+
+// ── Cells ───────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq)]
+enum Glyph {
+    Char(char),
+    /// Several chars that share a cell, such as a letter with combining marks.
+    Cluster(Box<str>),
+    /// The right half of the wide glyph in the cell before.
+    WideTail,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CellStyle {
+    fg: Option<Color>,
+    bg: Option<Color>,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    strikethrough: bool,
+    link: Option<Rc<str>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Cell {
+    glyph: Glyph,
+    style: CellStyle,
+}
+
+impl Cell {
+    fn blank(style: CellStyle) -> Self {
+        Cell {
+            glyph: Glyph::Char(' '),
+            style,
+        }
+    }
+}
+
+struct Grid {
+    cols: usize,
+    rows: usize,
+    cells: Vec<Cell>,
+}
+
+impl Grid {
+    /// Replays `frame`. Returns `None` if it has anything but text, cursor
+    /// positioning, styles and hyperlinks.
+    fn parse(frame: &[u8], cols: usize, rows: usize) -> Option<Grid> {
+        let mut rest = std::str::from_utf8(frame).ok()?;
+        let mut pen = Pen {
+            grid: Grid {
+                cols,
+                rows,
+                cells: vec![Cell::blank(CellStyle::default()); cols * rows],
+            },
+            row: 0,
+            col: 0,
+            style: CellStyle::default(),
+            last: None,
+        };
+        while let Some(c) = rest.chars().next() {
+            rest = &rest[c.len_utf8()..];
+            if c != '\x1b' {
+                pen.put(c);
+            } else if let Some(csi) = rest.strip_prefix('[') {
+                let end = csi.find(|c: char| ('\x40'..='\x7e').contains(&c))?;
+                let params = &csi[..end];
+                match csi.as_bytes()[end] {
+                    b'H' => pen.move_to(params)?,
+                    b'm' => pen.style.apply_sgr(params)?,
+                    _ => return None,
+                }
+                rest = &csi[end + 1..];
+            } else {
+                let link = rest.strip_prefix("]8;")?;
+                let end = link.find("\x1b\\")?;
+                let (_, url) = link[..end].split_once(';')?;
+                pen.style.link = (!url.is_empty()).then(|| Rc::from(url));
+                rest = &link[end + 2..];
+            }
+        }
+        Some(pen.grid)
+    }
+
+    /// The bytes that turn a terminal showing `prev` into one showing `self`.
+    fn diff(&self, prev: Option<&Grid>) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        // Where the terminal cursor is, if that is certain.
+        let mut cursor = None;
+        let mut style = &CellStyle::default();
+
+        for (i, cell) in self.cells.iter().enumerate() {
+            // Tails are painted together with the glyph they belong to.
+            if cell.glyph == Glyph::WideTail || prev.is_some_and(|p| p.cells[i] == *cell) {
+                continue;
+            }
+            let (row, col) = (i / self.cols, i % self.cols);
+            let at = MoveTo(col as u16, row as u16);
+            if out.is_empty() {
+                queue!(out, SetAttribute(Attribute::Reset))?;
+            }
+            if cursor != Some((row, col)) {
+                queue!(out, at)?;
+            }
+            if cell.style != *style {
+                cell.style.write_change(&mut out, style)?;
+                style = &cell.style;
+            }
+            let wide = col + 1 < self.cols && self.cells[i + 1].glyph == Glyph::WideTail;
+            // Terminals disagree on the width of these glyphs. Blank the cells
+            // first in case it draws fewer, and don't trust the cursor after.
+            let uncertain = wide || matches!(cell.glyph, Glyph::Cluster(_));
+            if uncertain {
+                queue!(out, Print(if wide { "  " } else { " " }), at)?;
+            }
+            match &cell.glyph {
+                Glyph::Char(c) => queue!(out, Print(c))?,
+                Glyph::Cluster(s) => queue!(out, Print(s))?,
+                Glyph::WideTail => {}
+            }
+            cursor = (!uncertain && col + 1 < self.cols).then_some((row, col + 1));
+        }
+        if !out.is_empty() {
+            CellStyle::default().write_change(&mut out, style)?;
+        }
+        Ok(out)
+    }
+}
+
+impl CellStyle {
+    /// Applies the parameters of an SGR sequence (`ESC [ params m`).
+    fn apply_sgr(&mut self, params: &str) -> Option<()> {
+        let mut codes = params.split(';').map(|p| match p {
+            "" => Some(0),
+            p => p.parse::<u8>().ok(),
+        });
+        while let Some(code) = codes.next() {
+            match code? {
+                0 => {
+                    // Hyperlinks are not an SGR attribute and survive a reset.
+                    *self = CellStyle {
+                        link: self.link.take(),
+                        ..CellStyle::default()
+                    }
+                }
+                1 => self.bold = true,
+                2 => self.dim = true,
+                3 => self.italic = true,
+                4 => self.underline = true,
+                9 => self.strikethrough = true,
+                39 => self.fg = None,
+                49 => self.bg = None,
+                target @ (38 | 48) => {
+                    let color = match codes.next()?? {
+                        2 => Color::Rgb {
+                            r: codes.next()??,
+                            g: codes.next()??,
+                            b: codes.next()??,
+                        },
+                        5 => Color::AnsiValue(codes.next()??),
+                        _ => return None,
+                    };
+                    if target == 38 {
+                        self.fg = Some(color);
+                    } else {
+                        self.bg = Some(color);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    fn write_change(&self, out: &mut Vec<u8>, from: &CellStyle) -> io::Result<()> {
+        if self.link != from.link {
+            let url = self.link.as_deref().unwrap_or_default();
+            queue!(out, Print(format_args!("\x1b]8;;{url}\x1b\\")))?;
+        }
+        queue!(out, SetAttribute(Attribute::Reset))?;
+        // Colors first: with NO_COLOR, crossterm's color commands are resets.
+        if let Some(fg) = self.fg {
+            queue!(out, SetForegroundColor(fg))?;
+        }
+        if let Some(bg) = self.bg {
+            queue!(out, SetBackgroundColor(bg))?;
+        }
+        for (on, attribute) in [
+            (self.bold, Attribute::Bold),
+            (self.dim, Attribute::Dim),
+            (self.italic, Attribute::Italic),
+            (self.underline, Attribute::Underlined),
+            (self.strikethrough, Attribute::CrossedOut),
+        ] {
+            if on {
+                queue!(out, SetAttribute(attribute))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// ── Drawing onto the grid ───────────────────────────────────────────────────
+
+struct Pen {
+    grid: Grid,
+    row: usize,
+    col: usize,
+    style: CellStyle,
+    /// Column of the glyph just drawn, which a following char may combine with.
+    last: Option<usize>,
+}
+
+impl Pen {
+    /// Handles the parameters of `ESC [ row ; col H`, which are 1-based.
+    fn move_to(&mut self, params: &str) -> Option<()> {
+        let (row, col) = params.split_once(';')?;
+        self.row = row.parse::<usize>().ok()?.checked_sub(1)?;
+        self.col = col.parse::<usize>().ok()?.checked_sub(1)?;
+        self.last = None;
+        Some(())
+    }
+
+    fn put(&mut self, c: char) {
+        if c == '\t' {
+            let stop = (self.col / TAB_STOP + 1) * TAB_STOP;
+            while self.col < stop.min(self.grid.cols) {
+                self.draw(Glyph::Char(' '), 1);
+            }
+            return;
+        }
+        // Control chars count as one column in the layout, so keep it aligned.
+        let c = if c.is_control() { ' ' } else { c };
+        if !c.is_ascii() && self.combine(c) {
+            return;
+        }
+        match c.width().unwrap_or(0) {
+            0 => {}
+            width => self.draw(Glyph::Char(c), width),
+        }
+    }
+
+    /// Adds `c` to the previous glyph if they are narrower together than apart:
+    /// combining marks, variation selectors and emoji sequences. The two halves of
+    /// a flag also belong together, though they are as wide apart.
+    fn combine(&mut self, c: char) -> bool {
+        let Some(col) = self.last else {
+            return false;
+        };
+        let mut text = match &self.grid.cells[self.row * self.grid.cols + col].glyph {
+            Glyph::Char(prev) => prev.to_string(),
+            Glyph::Cluster(prev) => prev.to_string(),
+            Glyph::WideTail => return false,
+        };
+        let is_flag_half = |c: char| ('\u{1f1e6}'..='\u{1f1ff}').contains(&c);
+        let is_flag =
+            is_flag_half(c) && text.chars().count() == 1 && text.starts_with(is_flag_half);
+        let char_width = c.width().unwrap_or(0);
+        let apart = text.width() + char_width;
+        text.push(c);
+        let together = text.width();
+        if char_width > 0 && together >= apart && !is_flag {
+            return false;
+        }
+        self.col = col;
+        self.draw(Glyph::Cluster(text.into()), together.clamp(1, 2));
+        true
+    }
+
+    /// Puts a glyph at the cursor. Whatever is past the right edge is cut off.
+    fn draw(&mut self, glyph: Glyph, width: usize) {
+        let col = self.col;
+        self.col += width;
+        self.last = None;
+        if self.row >= self.grid.rows || col >= self.grid.cols {
+            return;
+        }
+        if col + width > self.grid.cols {
+            self.set(col, Glyph::Char(' '));
+            return;
+        }
+        self.set(col, glyph);
+        if width == 2 {
+            self.set(col + 1, Glyph::WideTail);
+        }
+        self.last = Some(col);
+    }
+
+    fn set(&mut self, col: usize, glyph: Glyph) {
+        let i = self.row * self.grid.cols + col;
+        // Overwriting one half of a wide glyph erases the other half.
+        if glyph != Glyph::WideTail && self.grid.cells[i].glyph == Glyph::WideTail {
+            self.grid.cells[i - 1].glyph = Glyph::Char(' ');
+        }
+        if col + 1 < self.grid.cols && self.grid.cells[i + 1].glyph == Glyph::WideTail {
+            self.grid.cells[i + 1].glyph = Glyph::Char(' ');
+        }
+        self.grid.cells[i] = Cell {
+            glyph,
+            style: self.style.clone(),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grid(frame: &str) -> Grid {
+        Grid::parse(frame.as_bytes(), 10, 2).expect("frame has only cells")
+    }
+
+    /// Text of each row, with `~` for the right half of wide glyphs.
+    fn rows(grid: &Grid) -> Vec<String> {
+        grid.cells
+            .chunks(grid.cols)
+            .map(|row| {
+                row.iter()
+                    .map(|cell| match &cell.glyph {
+                        Glyph::Char(c) => c.to_string(),
+                        Glyph::Cluster(s) => s.to_string(),
+                        Glyph::WideTail => "~".to_string(),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn present(screen: &mut Screen, frame: &str) -> String {
+        let mut out = Vec::new();
+        screen.present(&mut out, frame.as_bytes(), 10, 2).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn identical_frame_writes_nothing() {
+        let mut screen = Screen::default();
+        assert!(present(&mut screen, "\x1b[1;1Hhello").contains("hello"));
+        assert_eq!(present(&mut screen, "\x1b[1;1Hhello"), "");
+    }
+
+    #[test]
+    fn only_changed_cells_are_written() {
+        let mut screen = Screen::default();
+        present(&mut screen, "\x1b[1;1Hhello");
+        let out = present(&mut screen, "\x1b[1;1Hhelpo");
+        assert!(out.contains("\x1b[1;4Hp"), "{out:?}");
+        assert!(!out.contains("hel"), "{out:?}");
+    }
+
+    #[test]
+    fn content_covered_by_an_overlay_is_never_written() {
+        let mut screen = Screen::default();
+        present(&mut screen, "\x1b[1;1Hdocument\x1b[1;3HMENU");
+        let out = present(&mut screen, "\x1b[1;1Hdocument\x1b[1;3HMENU\x1b[1;3H>");
+        assert!(out.contains("\x1b[1;3H>"), "{out:?}");
+        assert!(!out.contains('c') && !out.contains("ENU"), "{out:?}");
+    }
+
+    #[test]
+    fn style_change_alone_repaints_the_cell() {
+        let mut screen = Screen::default();
+        present(&mut screen, "\x1b[1;1Hab");
+        let out = present(&mut screen, "\x1b[1;1Ha\x1b[38;2;1;2;3mb");
+        assert!(out.contains("\x1b[1;2H"), "{out:?}");
+        assert!(out.contains('b') && !out.contains('a'), "{out:?}");
+    }
+
+    #[test]
+    fn resize_and_invalidate_repaint_everything() {
+        let mut screen = Screen::default();
+        present(&mut screen, "\x1b[1;1Hhello");
+        let mut out = Vec::new();
+        screen.present(&mut out, b"\x1b[1;1Hhello", 12, 2).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("hello"));
+
+        present(&mut screen, "\x1b[1;1Hhello");
+        screen.invalidate();
+        assert!(present(&mut screen, "\x1b[1;1Hhello").contains("hello"));
+    }
+
+    #[test]
+    fn image_frames_pass_through_and_force_a_full_repaint_after() {
+        for image in [
+            "\x1b_Ga=d,d=a\x1b\\",
+            "\x1bPq#0\x1b\\",
+            "\x1b]1337;File=inline=1:AA\x07",
+            "\x1b}ic#1;1;/x\0",
+        ] {
+            let mut screen = Screen::default();
+            present(&mut screen, "\x1b[1;1Hhello");
+            let frame = format!("\x1b[1;1Hhello{image}");
+            assert!(present(&mut screen, &frame).contains(&frame));
+            assert!(present(&mut screen, "\x1b[1;1Hhello").contains("hello"));
+        }
+    }
+
+    #[test]
+    fn wide_glyphs_take_two_cells_and_are_erased_whole() {
+        assert_eq!(rows(&grid("日本"))[0], "日~本~      ");
+        assert_eq!(rows(&grid("日本\x1b[1;2Hx"))[0], " x本~      ");
+        assert_eq!(rows(&grid("日本\x1b[1;3Hx"))[0], "日~x       ");
+        // Shifted by one column, over the halves of two glyphs
+        assert_eq!(rows(&grid("日本\x1b[1;2H語"))[0], " 語~       ");
+    }
+
+    #[test]
+    fn sequences_share_a_cell() {
+        for text in ["e\u{301}", "👩\u{200d}💻", "🇮🇳", "👍🏽", "⚠\u{fe0f}"] {
+            let grid = grid(&format!("{text}|"));
+            assert_eq!(grid.cells[0].glyph, Glyph::Cluster(text.into()));
+            assert_eq!(grid.cells[text.width()].glyph, Glyph::Char('|'), "{text}");
+        }
+    }
+
+    #[test]
+    fn text_is_cut_at_the_edges() {
+        let grid = grid("\x1b[1;8Habcdef\x1b[2;10H日\x1b[9;1Hx");
+        assert_eq!(rows(&grid), ["       abc", "          "]);
+    }
+
+    #[test]
+    fn tabs_advance_to_the_next_stop_and_controls_keep_their_column() {
+        assert_eq!(rows(&grid("ab\tc"))[0], "ab      c ");
+        assert_eq!(rows(&grid("a\rb"))[0], "a b       ");
+    }
+
+    #[test]
+    fn links_survive_a_style_reset_but_not_their_end() {
+        let grid = grid("\x1b]8;;http://x\x1b\\a\x1b[0mb\x1b]8;;\x1b\\c");
+        let links: Vec<_> = grid.cells[..3]
+            .iter()
+            .map(|c| c.style.link.as_deref())
+            .collect();
+        assert_eq!(links, [Some("http://x"), Some("http://x"), None]);
+    }
+
+    /// Applying the diff on top of the previous frame gives the next frame.
+    #[test]
+    fn diff_reproduces_the_frame() {
+        let frames = [
+            "\x1b[1;1H\x1b[1;38;5;4mhello\x1b[0m \x1b[48;2;1;2;3mab\x1b[2;1H日本語",
+            "\x1b[1;1Hx日本\x1b[0my\x1b[2;2H\x1b[2;3;4;9m語\x1b[0me\u{301}",
+            "\x1b[1;1H\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\\x1b[2;1Habc",
+            "",
+        ];
+        for from in frames {
+            for to in frames {
+                let (prev, next) = (grid(from), grid(to));
+                let diff = String::from_utf8(next.diff(Some(&prev)).unwrap()).unwrap();
+                let full = String::from_utf8(prev.diff(None).unwrap()).unwrap();
+                let replayed = grid(&format!("{full}{diff}"));
+                assert_eq!(replayed.cells, next.cells, "{from:?} -> {to:?}");
+            }
+        }
+    }
+}

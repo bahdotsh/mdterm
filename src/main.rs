@@ -6,6 +6,7 @@ mod image;
 mod json;
 mod markdown;
 mod picker_overlay;
+mod screen;
 mod style;
 mod theme;
 mod viewer;
