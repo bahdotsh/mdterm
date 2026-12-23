@@ -32,6 +32,8 @@ pub struct ViewerOptions {
     pub initial_content: String,
     pub filename: String,
     pub theme: Theme,
+    /// The theme `t` switches to.
+    pub alternate_theme: Theme,
     pub slide_mode: bool,
     pub line_numbers: bool,
     pub width_override: Option<usize>,
@@ -317,6 +319,7 @@ struct ViewerState {
 
     // Display
     theme: Theme,
+    alternate_theme: Theme,
     wrapped: Vec<Line>,
     doc_info: DocumentInfo,
     offset: usize,
@@ -447,6 +450,7 @@ impl ViewerState {
             content: opts.initial_content,
             filename: opts.filename,
             theme: opts.theme,
+            alternate_theme: opts.alternate_theme,
             wrapped: Vec::new(),
             doc_info: DocumentInfo {
                 code_blocks: Vec::new(),
@@ -613,6 +617,11 @@ impl ViewerState {
             return 0; // slides handle their own offset
         }
         self.wrapped.len().saturating_sub(self.viewport())
+    }
+
+    fn toggle_theme(&mut self) {
+        std::mem::swap(&mut self.theme, &mut self.alternate_theme);
+        self.rebuild();
     }
 
     fn rebuild(&mut self) {
@@ -1799,8 +1808,7 @@ fn handle_normal(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) -> 
 
         // Theme toggle
         KeyCode::Char('t') => {
-            state.theme = state.theme.toggle();
-            state.rebuild();
+            state.toggle_theme();
         }
 
         // Line numbers toggle
@@ -2007,8 +2015,7 @@ fn handle_slide_keys(state: &mut ViewerState, code: KeyCode) -> bool {
             state.current_slide = num_slides.saturating_sub(1);
         }
         KeyCode::Char('t') => {
-            state.theme = state.theme.toggle();
-            state.rebuild();
+            state.toggle_theme();
         }
         KeyCode::Char('p') => {
             state.open_file_picker();
@@ -4518,6 +4525,7 @@ mod tests {
             initial_content: String::new(),
             filename: String::new(),
             theme: crate::theme::Theme::dark(),
+            alternate_theme: crate::theme::Theme::light(),
             slide_mode: false,
             line_numbers: false,
             width_override: None,
@@ -4625,6 +4633,17 @@ mod tests {
 
     use crate::file_picker::TestTree;
 
+    #[test]
+    fn theme_toggle_switches_and_restores() {
+        let mut state = make_state(&[], "# Title", None);
+        let (dark, light) = (state.theme.bg, state.alternate_theme.bg);
+        assert_ne!(dark, light);
+        state.toggle_theme();
+        assert_eq!(state.theme.bg, light);
+        state.toggle_theme();
+        assert_eq!(state.theme.bg, dark);
+    }
+
     fn make_state(files: &[PathBuf], content: &str, picker_root: Option<PathBuf>) -> ViewerState {
         let files: Vec<String> = files
             .iter()
@@ -4636,6 +4655,7 @@ mod tests {
                 files,
                 initial_content: content.to_string(),
                 theme: crate::theme::Theme::dark(),
+                alternate_theme: crate::theme::Theme::light(),
                 slide_mode: false,
                 line_numbers: false,
                 width_override: None,

@@ -64,10 +64,8 @@ fn main() {
 
     // Determine theme
     let theme_name = cli.theme.as_deref().unwrap_or(&config.theme);
-    let initial_theme = match theme_name {
-        "light" => theme::Theme::light(),
-        _ => theme::Theme::dark(),
-    };
+    let is_light = theme_name == "light";
+    let initial_theme = load_theme(&config, is_light);
 
     let line_numbers = cli.line_numbers || config.line_numbers;
     let width = if cli.width > 0 {
@@ -147,6 +145,7 @@ fn main() {
             initial_content: content,
             filename,
             theme: initial_theme,
+            alternate_theme: load_theme(&config, !is_light),
             slide_mode: cli.slides,
             line_numbers,
             width_override: if width > 0 { Some(width) } else { None },
@@ -182,6 +181,27 @@ fn main() {
             viewer::print_lines(&wrapped);
         }
     }
+}
+
+/// Build the light or dark theme, applying the user's theme file if configured.
+/// Problems are reported on stderr and fall back to the built-in colors.
+fn load_theme(config: &config::Config, light: bool) -> theme::Theme {
+    let (base, name) = if light {
+        (theme::Theme::light(), &config.theme_light)
+    } else {
+        (theme::Theme::dark(), &config.theme_dark)
+    };
+    let Some(name) = name else {
+        return base;
+    };
+    let (theme, warnings) = match config::read_theme_file(name) {
+        Ok(contents) => base.with_overrides(&contents),
+        Err(e) => (base, vec![e]),
+    };
+    for warning in warnings {
+        eprintln!("Warning: theme {name:?}: {warning}");
+    }
+    theme
 }
 
 fn read_stdin_or_exit() -> String {
