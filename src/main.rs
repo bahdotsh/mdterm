@@ -195,7 +195,11 @@ fn main() {
                 }
             }
         } else {
-            markdown::render(&content, w, &initial_theme, line_numbers)
+            let options = markdown::RenderOptions {
+                line_numbers,
+                ..Default::default()
+            };
+            markdown::render(&content, w, &initial_theme, &options)
         };
         let wrapped = style::wrap_lines(&lines, w);
         if cli.no_color {
