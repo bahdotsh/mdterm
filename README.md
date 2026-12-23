@@ -39,6 +39,7 @@ A terminal-based Markdown viewer written in Rust. Renders Markdown files with sy
 - **Config file** — `~/.config/mdterm/config.toml` for persistent preferences
 - **Custom key bindings** — Rebind any action in the config file
 - **Word wrapping** — Responsive re-wrapping on terminal resize
+- **Wide tables and diagrams** — Scroll sideways instead of wrapping or cutting them off
 - **JSON viewer** — Render JSON files with syntax-colored keys, values, and structure
 - **Pipe-friendly** — Outputs plain styled text when stdout is piped
 
@@ -81,6 +82,7 @@ These are the default keys. Most can be changed in the [config file](#key-bindin
 |-----|--------|
 | `j` / `Down` | Scroll down one line |
 | `k` / `Up` | Scroll up one line |
+| `Left` / `Right` (or `<` / `>`) | Scroll wide tables and diagrams sideways |
 | `Space` / `Page Down` | Page down |
 | `b` / `Page Up` | Page up |
 | `d` / `u` (or `Ctrl+d` / `Ctrl+u`) | Half-page down / up |
@@ -88,7 +90,7 @@ These are the default keys. Most can be changed in the [config file](#key-bindin
 | `G` / `End` | Jump to bottom |
 | `[` / `]` | Previous / next heading |
 | `Backspace` | Go back (after following a local file link) |
-| Mouse scroll | Scroll up/down |
+| Mouse scroll | Scroll up/down, or sideways with a horizontal wheel or trackpad |
 | Click / drag scrollbar | Jump to a position / scroll through the document |
 
 ### Search
@@ -145,6 +147,7 @@ The directory is scanned in the background. Hidden directories (except `.github`
 |-----|--------|
 | `Right` / `Space` / `l` / `j` / `Down` / `Page Down` | Next slide |
 | `Left` / `b` / `h` / `k` / `Up` / `Page Up` | Previous slide |
+| `<` / `>` | Scroll wide tables and diagrams sideways |
 | `g` / `Home` | First slide |
 | `G` / `End` | Last slide |
 
@@ -188,11 +191,11 @@ prev_match = "K"
 
 | Where | Actions |
 |-------|---------|
-| Movement | `scroll_down`, `scroll_up`, `half_page_down`, `half_page_up`, `page_down`, `page_up`, `top`, `bottom`, `prev_heading`, `next_heading` |
+| Movement | `scroll_down`, `scroll_up`, `scroll_left`, `scroll_right`, `half_page_down`, `half_page_up`, `page_down`, `page_up`, `top`, `bottom`, `prev_heading`, `next_heading` |
 | Files | `next_file`, `prev_file`, `back`, `file_picker` |
 | Search and lists | `search`, `next_match`, `prev_match`, `toc`, `links`, `fuzzy_heading` |
 | Other | `help`, `copy_document`, `copy_code`, `toggle_theme`, `toggle_line_numbers`, `toggle_mouse`, `redraw`, `quit` |
-| Slide mode | `next_slide`, `prev_slide`; the scroll and page actions also change slides |
+| Slide mode | `next_slide`, `prev_slide`; `scroll_down`, `scroll_up` and the page actions also change slides |
 | JSON | `json_toggle`, `json_expand`, `json_collapse`, `json_expand_all`, `json_collapse_all`, `json_graph` |
 
 Unknown actions, invalid keys and keys assigned twice are reported on stderr and ignored.

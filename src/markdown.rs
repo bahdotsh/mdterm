@@ -13,7 +13,7 @@ use crate::diagram;
 use crate::highlight::{self, Marker};
 use crate::style::{
     BLOCKQUOTE_PREFIX, BLOCKQUOTE_PREFIX_TRIMMED, CodeBlockContent, DocumentInfo, Line, LineMeta,
-    Style, StyledSpan,
+    Overflow, Style, StyledSpan,
 };
 use crate::theme::Theme;
 
@@ -23,6 +23,7 @@ struct Renderer<'a> {
     current_spans: Vec<StyledSpan>,
     width: usize,
     line_numbers: bool,
+    overflow: Overflow,
 
     // Inline style state
     bold: bool,
@@ -116,6 +117,7 @@ impl<'a> Renderer<'a> {
             current_spans: Vec::new(),
             width,
             line_numbers,
+            overflow: Overflow::Fit,
             bold: false,
             italic: false,
             strikethrough: false,
@@ -772,7 +774,9 @@ impl<'a> Renderer<'a> {
         let total_natural: usize = col_widths.iter().sum();
         let available = self.width.saturating_sub(overhead);
 
-        if available > 0 && total_natural > available {
+        if self.overflow == Overflow::Scroll {
+            col_widths = scrolling_column_widths(&col_widths, self.width);
+        } else if available > 0 && total_natural > available {
             let available = available.max(MIN_COLUMN_WIDTH * num_cols);
             let fair_share = available / num_cols;
             let mut fixed_width = 0usize;
@@ -826,7 +830,7 @@ impl<'a> Renderer<'a> {
                     text: s,
                     style: border_style.clone(),
                 }],
-                meta: LineMeta::None,
+                meta: LineMeta::Table,
                 ..Default::default()
             }
         };
@@ -911,7 +915,7 @@ impl<'a> Renderer<'a> {
                 }
                 self.lines.push(Line {
                     spans,
-                    meta: LineMeta::None,
+                    meta: LineMeta::Table,
                     ..Default::default()
                 });
             }
@@ -1494,6 +1498,36 @@ impl<'a> Renderer<'a> {
     }
 }
 
+/// Column widths of a table that can be scrolled sideways.
+///
+/// Columns keep their natural width, so that the cells don't wrap. Only text
+/// longer than about half the display does, as reading that would take scrolling
+/// back and forth on every line. Such columns share the space that is left, so
+/// a table of two columns always fits, except on very narrow displays.
+fn scrolling_column_widths(natural: &[usize], width: usize) -> Vec<usize> {
+    const MIN_WRAP_WIDTH: usize = 20;
+    // Indentation, borders and padding
+    let overhead = |cols: usize| 3 + 3 * cols;
+    let limit = (width.saturating_sub(overhead(2)) / 2)
+        .max(MIN_WRAP_WIDTH)
+        .min(width.saturating_sub(overhead(1)))
+        .max(3);
+
+    let mut widths: Vec<usize> = natural.iter().map(|&w| w.min(limit)).collect();
+    let used = overhead(widths.len()) + widths.iter().sum::<usize>();
+    let mut spare = width.saturating_sub(used);
+
+    // Shortest first, so that what a column doesn't need goes to the others
+    let mut long: Vec<usize> = (0..natural.len()).filter(|&i| natural[i] > limit).collect();
+    long.sort_by_key(|&i| natural[i]);
+    for (done, &i) in long.iter().enumerate() {
+        let extra = (spare / (long.len() - done)).min(natural[i] - limit);
+        widths[i] += extra;
+        spare -= extra;
+    }
+    widths
+}
+
 /// Word-wrap a table cell
 fn wrap_cell(spans: &[StyledSpan], width: usize) -> Vec<Vec<StyledSpan>> {
     if width == 0 {
@@ -1987,7 +2021,7 @@ pub fn render(
     line_numbers: bool,
 ) -> (Vec<Line>, DocumentInfo) {
     let res = SyntectRes::load();
-    render_with(input, width, theme, line_numbers, &res)
+    render_with(input, width, theme, line_numbers, Overflow::Fit, &res)
 }
 
 /// Processes the frontmatter `input` opens with, if any, and returns the offset
@@ -2028,6 +2062,7 @@ pub fn render_with(
     width: usize,
     theme: &Theme,
     line_numbers: bool,
+    overflow: Overflow,
     syntect_res: &SyntectRes,
 ) -> (Vec<Line>, DocumentInfo) {
     // Colored command output: the parser gets the text, the renderer the colors
@@ -2043,6 +2078,7 @@ pub fn render_with(
         &syntect_res.theme_set,
     );
 
+    renderer.overflow = overflow;
     renderer.ansi_changes = &stripped.changes;
     renderer.ansi_pending = &stripped.changes;
 
@@ -2625,6 +2661,32 @@ mod tests {
         assert_eq!(line_text(&lines[1]), "  │ ID  │ Name │");
     }
 
+    #[test]
+    fn scrolling_table_wraps_only_long_text() {
+        // Everything fits
+        assert_eq!(scrolling_column_widths(&[4, 10], 80), [4, 10]);
+        // Too wide together, but no cell is long
+        assert_eq!(scrolling_column_widths(&[30; 5], 80), [30; 5]);
+        // One or two columns of prose fill the display exactly
+        assert_eq!(scrolling_column_widths(&[200], 80), [74]);
+        assert_eq!(scrolling_column_widths(&[4, 200], 80), [4, 67]);
+        assert_eq!(scrolling_column_widths(&[200, 200], 80), [35, 36]);
+        assert_eq!(scrolling_column_widths(&[200, 36, 3], 80), [35, 35, 3]);
+        assert_eq!(scrolling_column_widths(&[3], 0), [3]);
+    }
+
+    #[test]
+    fn scrolling_table_keeps_cells_on_one_line() {
+        let cells = ["some words that fit"; 8].join(" | ");
+        let input = format!("| {cells} |\n|{}\n| {cells} |", "---|".repeat(8));
+        let res = SyntectRes::load();
+        let (lines, _) = render_with(&input, 60, &Theme::dark(), false, Overflow::Scroll, &res);
+        let rows: Vec<&Line> = lines.iter().filter(|l| l.is_grid()).collect();
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|l| l.display_width() == 3 + 22 * 8));
+        assert_eq!(line_text(rows[3]).matches("some words that fit").count(), 8);
+    }
+
     // ── Code blocks ─────────────────────────────────────────────────────────
 
     #[test]
@@ -2725,7 +2787,7 @@ mod tests {
 
     fn wrapped_text(input: &str, width: usize) -> Vec<String> {
         let res = SyntectRes::load();
-        let (lines, _) = render_with(input, width, &Theme::dark(), false, &res);
+        let (lines, _) = render_with(input, width, &Theme::dark(), false, Overflow::Fit, &res);
         let wrapped = crate::style::wrap_lines(&lines, width);
         for line in &wrapped {
             assert!(line.display_width() <= width, "{:?}", line_text(line));

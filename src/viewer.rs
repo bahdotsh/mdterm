@@ -22,7 +22,9 @@ use crate::file_picker::{FilePickerState, listed_path, openable_path, sanitize_f
 use crate::keymap::{Action, Context, KeyMap};
 use crate::markdown::SyntectRes;
 use crate::screen::{Area, Screen};
-use crate::style::{DocumentInfo, Line, LineMeta, Style, StyledSpan, wrap_lines};
+use crate::style::{
+    DocumentInfo, Line, LineMeta, Overflow, Style, StyledSpan, slice_columns, wrap_lines_with,
+};
 use crate::theme::Theme;
 
 // ── Public API ──────────────────────────────────────────────────────────────
@@ -489,6 +491,9 @@ struct ViewerState {
     wrapped: Vec<Line>,
     doc_info: DocumentInfo,
     offset: usize,
+    /// Columns that wide tables and diagrams are scrolled to the right. Each one
+    /// stops at its own right edge, see `h_shift()`.
+    h_offset: usize,
     /// Columns the viewer draws on: those of the terminal, up to the display width.
     cols: u16,
     rows: u16,
@@ -657,6 +662,7 @@ impl ViewerState {
                 code_blocks: Vec::new(),
             },
             offset: 0,
+            h_offset: 0,
             cols: limit_cols(cols, opts.width_override),
             rows,
             term_cols: cols,
@@ -880,6 +886,77 @@ impl ViewerState {
         }
     }
 
+    /// Columns of `line` that don't fit the display. Only tables and diagrams
+    /// have any, as other lines are wrapped.
+    fn h_overflow(&self, line: &Line) -> usize {
+        if !line.is_grid() {
+            return 0;
+        }
+        line.display_width().saturating_sub(self.content_width())
+    }
+
+    /// Columns of `line` that are scrolled out of view on the left.
+    fn h_shift(&self, line: &Line) -> usize {
+        self.h_offset.min(self.h_overflow(line))
+    }
+
+    /// How far the lines on screen can be scrolled sideways.
+    fn max_h_offset(&self) -> usize {
+        let (start, end) = self.visible_line_window();
+        self.wrapped
+            .iter()
+            .take(end)
+            .skip(start)
+            .take(self.viewport())
+            .map(|line| self.h_overflow(line))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn scroll_sideways(&mut self, cols: isize) {
+        // Moving the text under a held button would change what was pressed.
+        if self.selection.is_some_and(|s| s.dragging) {
+            return;
+        }
+        let max = self.max_h_offset();
+        if max == 0 {
+            return;
+        }
+        let offset = self.h_offset.min(max).saturating_add_signed(cols).min(max);
+        if offset != self.h_offset {
+            self.h_offset = offset;
+            self.dirty = true;
+        }
+    }
+
+    fn go_to_slide(&mut self, slide: usize) {
+        if slide != self.current_slide {
+            self.current_slide = slide;
+            self.h_offset = 0;
+        }
+    }
+
+    /// Scrolls to the current search match.
+    fn scroll_to_match(&mut self) {
+        let (viewport, max_offset) = (self.viewport(), self.max_offset());
+        scroll_to_match(&self.search, &mut self.offset, viewport, max_offset);
+
+        let Some(found) = self.search.matches.get(self.search.current_idx) else {
+            return;
+        };
+        let Some(line) = self.wrapped.get(found.line) else {
+            return;
+        };
+        if self.h_overflow(line) == 0 {
+            return;
+        }
+        let (start, end) = (line.col_at_char(found.start), line.col_at_char(found.end));
+        let (shift, width) = (self.h_shift(line), self.content_width());
+        if start < shift || end > shift + width {
+            self.h_offset = start.saturating_sub(width / 3).min(self.h_overflow(line));
+        }
+    }
+
     fn toggle_theme(&mut self) {
         std::mem::swap(&mut self.theme, &mut self.alternate_theme);
         self.rebuild();
@@ -945,6 +1022,7 @@ impl ViewerState {
                     cw,
                     &self.theme,
                     self.line_numbers,
+                    Overflow::Scroll,
                     &self.syntect_res,
                 )
             }
@@ -955,6 +1033,7 @@ impl ViewerState {
                 cw,
                 &self.theme,
                 self.line_numbers,
+                Overflow::Scroll,
                 &self.syntect_res,
             )
         };
@@ -977,7 +1056,7 @@ impl ViewerState {
             }
         }
 
-        self.wrapped = wrap_lines(&lines, cw);
+        self.wrapped = wrap_lines_with(&lines, cw, Overflow::Scroll);
         self.doc_info = doc_info;
 
         // Queue any not-yet-fetched images; actual fetching happens in the
@@ -1243,6 +1322,7 @@ impl ViewerState {
         self.current_file_idx = Some(idx);
         self.filename = self.files[idx].clone();
         self.offset = 0;
+        self.h_offset = 0;
         self.search.clear();
         self.json_view = None;
         self.cached_json = None;
@@ -1380,8 +1460,17 @@ impl ViewerState {
     fn selection_pos_at(&self, term_row: usize, term_col: usize) -> Option<(usize, usize)> {
         let line_idx = self.line_idx_at_row(term_row)?;
         let line = self.wrapped.get(line_idx)?;
-        let content_col = term_col.saturating_sub(Self::GUTTER_COLS);
-        Some((line_idx, line.char_offset_at_col(content_col)))
+        Some((line_idx, self.char_offset_at(line, term_col)))
+    }
+
+    /// The character offset on `line` at a terminal column.
+    fn char_offset_at(&self, line: &Line, term_col: usize) -> usize {
+        let mut col = term_col.saturating_sub(Self::GUTTER_COLS);
+        if self.h_overflow(line) > 0 {
+            // Past the right edge there is more text, which is out of view.
+            col = col.min(self.content_width()) + self.h_shift(line);
+        }
+        line.char_offset_at_col(col)
     }
 
     /// Like `selection_pos_at`, but clamps out-of-range rows to the nearest
@@ -1395,8 +1484,7 @@ impl ViewerState {
         let row = term_row.clamp(1, self.viewport().max(1));
         let idx = (start + row - 1).min(last);
         let line = self.wrapped.get(idx)?;
-        let content_col = term_col.saturating_sub(Self::GUTTER_COLS);
-        Some((idx, line.char_offset_at_col(content_col)))
+        Some((idx, self.char_offset_at(line, term_col)))
     }
 
     /// True when every span on `line` is decoration — a code block's top or
@@ -1616,11 +1704,12 @@ impl ViewerState {
     /// sits under the release row — the two differ if the view scrolled while
     /// the button was held.
     fn link_at_line_col(&self, line_idx: usize, term_col: usize) -> Option<&str> {
-        if term_col < Self::GUTTER_COLS {
+        let content_col = term_col.checked_sub(Self::GUTTER_COLS)?;
+        if content_col >= self.content_width() {
             return None;
         }
-        let content_col = term_col - Self::GUTTER_COLS;
         let line = self.wrapped.get(line_idx)?;
+        let content_col = content_col + self.h_shift(line);
         let mut col = 0;
         for span in &line.spans {
             let span_len = UnicodeWidthStr::width(span.text.as_str());
@@ -1824,7 +1913,7 @@ fn handle_event(state: &mut ViewerState, mut ev: Event) -> bool {
                     }
                     _ if state.slide_mode => {
                         if state.current_slide + 1 < state.slide_boundaries.len() {
-                            state.current_slide += 1;
+                            state.go_to_slide(state.current_slide + 1);
                         }
                     }
                     _ => {
@@ -1863,7 +1952,7 @@ fn handle_event(state: &mut ViewerState, mut ev: Event) -> bool {
                         handle_file_picker(state, KeyCode::Up, KeyModifiers::empty());
                     }
                     _ if state.slide_mode => {
-                        state.current_slide = state.current_slide.saturating_sub(1);
+                        state.go_to_slide(state.current_slide.saturating_sub(1));
                     }
                     _ => {
                         state.offset = state.offset.saturating_sub(3);
@@ -1878,6 +1967,15 @@ fn handle_event(state: &mut ViewerState, mut ev: Event) -> bool {
                 {
                     state.dirty = true;
                 }
+            }
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+                if matches!(state.mode, ViewMode::Normal | ViewMode::Search) =>
+            {
+                state.scroll_sideways(if me.kind == MouseEventKind::ScrollLeft {
+                    -H_WHEEL_STEP
+                } else {
+                    H_WHEEL_STEP
+                });
             }
             // Mouse-down starts a selection; it deliberately does *not* run the
             // click action. That happens on release, once we know whether the
@@ -2544,11 +2642,11 @@ fn handle_normal(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) -> 
         }
         KeyCode::Char('n') if state.search.has_results() => {
             state.search.next();
-            scroll_to_match(&state.search, &mut state.offset, viewport, max_offset);
+            state.scroll_to_match();
         }
         KeyCode::Char('N') if state.search.has_results() => {
             state.search.prev();
-            scroll_to_match(&state.search, &mut state.offset, viewport, max_offset);
+            state.scroll_to_match();
         }
 
         // TOC
@@ -2657,6 +2755,8 @@ fn handle_normal(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) -> 
         KeyCode::Up | KeyCode::Char('k') => {
             state.offset = state.offset.saturating_sub(1);
         }
+        KeyCode::Left | KeyCode::Char('<') => state.scroll_sideways(-H_KEY_STEP),
+        KeyCode::Right | KeyCode::Char('>') => state.scroll_sideways(H_KEY_STEP),
         KeyCode::Char(' ') | KeyCode::PageDown => {
             state.offset = (state.offset + viewport).min(max_offset);
         }
@@ -2680,6 +2780,10 @@ fn handle_normal(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) -> 
     false
 }
 
+/// Columns to scroll sideways per key press and per step of the mouse wheel.
+const H_KEY_STEP: isize = 8;
+const H_WHEEL_STEP: isize = 4;
+
 fn handle_slide_keys(state: &mut ViewerState, code: KeyCode) -> bool {
     let num_slides = state.slide_boundaries.len().max(1);
     match code {
@@ -2692,7 +2796,7 @@ fn handle_slide_keys(state: &mut ViewerState, code: KeyCode) -> bool {
         | KeyCode::PageDown
             if state.current_slide + 1 < num_slides =>
         {
-            state.current_slide += 1;
+            state.go_to_slide(state.current_slide + 1);
         }
         KeyCode::Left
         | KeyCode::Char('h')
@@ -2700,14 +2804,16 @@ fn handle_slide_keys(state: &mut ViewerState, code: KeyCode) -> bool {
         | KeyCode::Up
         | KeyCode::PageUp
         | KeyCode::Char('b') => {
-            state.current_slide = state.current_slide.saturating_sub(1);
+            state.go_to_slide(state.current_slide.saturating_sub(1));
         }
         KeyCode::Char('g') | KeyCode::Home => {
-            state.current_slide = 0;
+            state.go_to_slide(0);
         }
         KeyCode::Char('G') | KeyCode::End => {
-            state.current_slide = num_slides.saturating_sub(1);
+            state.go_to_slide(num_slides.saturating_sub(1));
         }
+        KeyCode::Char('<') => state.scroll_sideways(-H_KEY_STEP),
+        KeyCode::Char('>') => state.scroll_sideways(H_KEY_STEP),
         KeyCode::Char('t') => {
             state.toggle_theme();
         }
@@ -2730,9 +2836,7 @@ fn handle_search(state: &mut ViewerState, code: KeyCode) {
             state.search.input_active = false;
             state.search.execute(&state.wrapped);
             state.search.jump_nearest(state.offset);
-            let viewport = state.viewport();
-            let max_offset = state.max_offset();
-            scroll_to_match(&state.search, &mut state.offset, viewport, max_offset);
+            state.scroll_to_match();
             state.set_mode(ViewMode::Normal);
         }
         KeyCode::Backspace => {
@@ -3439,19 +3543,28 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
         queue!(stdout, MoveTo(0, (row + 1) as u16))?;
 
         let line_idx = slide_start + row;
+        let line = state.wrapped.get(line_idx).filter(|_| line_idx < slide_end);
+
+        // The blank columns next to the borders show where a line goes on
+        let h_overflow = line.map_or(0, |line| state.h_overflow(line));
+        let h_shift = state.h_offset.min(h_overflow);
+        let more_left = if h_shift > 0 { "‹" } else { " " };
+        let more_right = if h_shift < h_overflow { "›" } else { " " };
 
         queue!(
             stdout,
             SetBackgroundColor(theme.bg),
             SetForegroundColor(theme.border),
-            Print("│ "),
+            Print("│"),
+            SetForegroundColor(theme.position),
+            Print(more_left),
             SetAttribute(Attribute::Reset),
             SetBackgroundColor(theme.bg),
         )?;
 
         let mut drew_inline_image = false;
         // Clamp to current slide: lines past slide_end render as blank.
-        if let Some(line) = state.wrapped.get(line_idx).filter(|_| line_idx < slide_end) {
+        if let Some(line) = line {
             // Render image pixels inline (Kitty / iTerm2).
             // Suppressed when an overlay is active to prevent images bleeding through.
             if !suppress_images
@@ -3553,6 +3666,10 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
                     let base_spans = base.as_deref().unwrap_or(&line.spans);
                     styled = Some(apply_selection_highlight(base_spans, range, theme));
                 }
+                if h_overflow > 0 {
+                    let spans = styled.as_deref().unwrap_or(&line.spans);
+                    styled = Some(slice_columns(spans, h_shift, content_width));
+                }
                 let spans: &[StyledSpan] = styled.as_deref().unwrap_or(&line.spans);
 
                 let mut col = 0;
@@ -3607,12 +3724,18 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
             SetBackgroundColor(theme.bg),
         )?;
 
+        queue!(
+            stdout,
+            SetForegroundColor(theme.position),
+            Print(more_right)
+        )?;
+
         // Scrollbar / right border
         if scrollbar.is_some_and(|bar| bar.thumb_contains(row)) {
             queue!(
                 stdout,
                 SetForegroundColor(theme.scrollbar_thumb),
-                Print(" ┃"),
+                Print("┃"),
                 SetAttribute(Attribute::Reset),
             )?;
         } else {
@@ -3624,7 +3747,7 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
             queue!(
                 stdout,
                 SetForegroundColor(bar_color),
-                Print(" │"),
+                Print("│"),
                 SetAttribute(Attribute::Reset),
             )?;
         }
@@ -3723,6 +3846,9 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
     Ok(())
 }
 
+/// Shown in the status bar while something on screen can be scrolled sideways.
+const SIDEWAYS_HINT: (&[Action], &str) = (&[Action::ScrollLeft, Action::ScrollRight], "scroll");
+
 fn render_status_bar(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let width = state.cols as usize;
     let viewport = state.viewport();
@@ -3777,13 +3903,14 @@ fn render_status_bar(stdout: &mut impl Write, state: &ViewerState) -> io::Result
         let num_slides = state.slide_boundaries.len().max(1);
         let slide_label = format!(" Slide {}/{} ", state.current_slide + 1, num_slides);
         let slide_len = slide_label.chars().count();
-        let hint = state.keys.hint(
-            Context::Slides,
-            &[
-                (&[Action::PrevSlide, Action::NextSlide], "navigate"),
-                (&[Action::ToggleTheme], "theme"),
-            ],
-        );
+        let mut items: Vec<(&[Action], &str)> = vec![
+            (&[Action::PrevSlide, Action::NextSlide], "navigate"),
+            (&[Action::ToggleTheme], "theme"),
+        ];
+        if state.max_h_offset() > 0 {
+            items.insert(0, SIDEWAYS_HINT);
+        }
+        let hint = state.keys.hint(Context::Slides, &items);
         let hint_len = hint.chars().count();
         let needed = 4 + slide_len + hint_len;
         let (show_hint, fill) = if width > needed {
@@ -3974,17 +4101,18 @@ fn render_status_bar(stdout: &mut impl Write, state: &ViewerState) -> io::Result
     };
     let loading_len = loading_label.chars().count();
 
-    let hint = state.keys.hint(
-        Context::Normal,
-        &[
-            (&[Action::Search], "search"),
-            (&[Action::FilePicker], "files"),
-            (&[Action::Toc], "toc"),
-            (&[Action::Links], "links"),
-            (&[Action::ToggleTheme], "theme"),
-            (&[Action::Help], "help"),
-        ],
-    );
+    let mut items: Vec<(&[Action], &str)> = vec![
+        (&[Action::Search], "search"),
+        (&[Action::FilePicker], "files"),
+        (&[Action::Toc], "toc"),
+        (&[Action::Links], "links"),
+        (&[Action::ToggleTheme], "theme"),
+        (&[Action::Help], "help"),
+    ];
+    if state.max_h_offset() > 0 {
+        items.insert(0, SIDEWAYS_HINT);
+    }
+    let hint = state.keys.hint(Context::Normal, &items);
     let hint_len = hint.chars().count();
     let needed = 4 + hint_len + loading_len + pos_len;
     let (show_hint, fill) = if width > needed {
@@ -4634,6 +4762,8 @@ pub(crate) fn help_sections(keys: &KeyMap) -> Vec<HelpSection> {
             entries: vec![
                 key(Action::ScrollDown, "Scroll down one line"),
                 key(Action::ScrollUp, "Scroll up one line"),
+                key(Action::ScrollLeft, "Scroll wide tables and diagrams left"),
+                key(Action::ScrollRight, "Scroll wide tables and diagrams right"),
                 key(Action::HalfPageDown, "Scroll down half page"),
                 key(Action::HalfPageUp, "Scroll up half page"),
                 key(Action::PageDown, "Scroll down full page"),
@@ -5686,8 +5816,9 @@ mod tests {
     fn make_rendered_state(md: &str, width: usize) -> ViewerState {
         let theme = crate::theme::Theme::dark();
         let res = SyntectRes::load();
-        let (lines, _) = crate::markdown::render_with(md, width, &theme, false, &res);
-        make_state_with_lines(wrap_lines(&lines, width))
+        let (lines, _) =
+            crate::markdown::render_with(md, width, &theme, false, Overflow::Scroll, &res);
+        make_state_with_lines(wrap_lines_with(&lines, width, Overflow::Scroll))
     }
 
     /// Selects the whole document and returns what would be copied.
@@ -5722,9 +5853,15 @@ mod tests {
         let theme = crate::theme::Theme::dark();
         let res = SyntectRes::load();
         // line_numbers: true — the numbers are frame, not content.
-        let (lines, _) =
-            crate::markdown::render_with("```rust\nlet x = 1;\n```\n", 80, &theme, true, &res);
-        let mut state = make_state_with_lines(wrap_lines(&lines, 80));
+        let (lines, _) = crate::markdown::render_with(
+            "```rust\nlet x = 1;\n```\n",
+            80,
+            &theme,
+            true,
+            Overflow::Scroll,
+            &res,
+        );
+        let mut state = make_state_with_lines(wrap_lines_with(&lines, 80, Overflow::Scroll));
         assert_eq!(select_all(&mut state).trim(), "let x = 1;");
     }
 
@@ -5818,7 +5955,7 @@ mod tests {
         let (plain, _) = crate::json::render(src, 80, &theme).unwrap();
         let cards = crate::json::render_interactive(&value, 80, &theme, &expanded).0;
         for lines in [plain, cards] {
-            let mut state = make_state_with_lines(wrap_lines(&lines, 80));
+            let mut state = make_state_with_lines(wrap_lines_with(&lines, 80, Overflow::Scroll));
             let copied = select_all(&mut state);
             assert!(
                 !copied.contains(|c: char| ('\u{2500}'..='\u{257f}').contains(&c)),
@@ -7312,5 +7449,156 @@ mod tests {
         assert_eq!(present(&mut state), "");
         handle_event(&mut state, Event::Resize(80, 24));
         assert!(present(&mut state).contains("text"));
+    }
+
+    // ── Scrolling sideways ────────────────────────────────────────────────
+
+    /// A table of 10 columns, `a0` to `a9`, that is twice as wide as the
+    /// display, between two paragraphs. The last cell is a link.
+    fn wide_table() -> String {
+        let row = |name: &str, last: &str| {
+            let cells: Vec<String> = (0..9)
+                .map(|i| format!("{name}{i} {}", "x".repeat(9)))
+                .collect();
+            format!("| {} | {last} |\n", cells.join(" | "))
+        };
+        format!(
+            "before\n\n{}|{}\n{}\nafter\n",
+            row("a", "a9"),
+            "---|".repeat(10),
+            row("b", "[b9](http://x)"),
+        )
+    }
+
+    /// The text on screen, by row.
+    fn screen_text(state: &mut ViewerState) -> Vec<String> {
+        let frame = String::from_utf8(frame(state)).unwrap();
+        let escapes = regex::Regex::new("\x1b(\\[[0-9;?]*[A-Za-z]|\\][^\x1b]*\x1b\\\\)").unwrap();
+        // Every row starts with a cursor movement to its first column
+        let rows = regex::Regex::new("\x1b\\[[0-9]+;1H").unwrap();
+        rows.split(&frame)
+            .skip(1)
+            .map(|row| escapes.replace_all(row, "").into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn wide_tables_scroll_to_both_ends() {
+        let mut state = make_state(&[], &wide_table(), None);
+        let header = |state: &mut ViewerState| {
+            let rows = screen_text(state);
+            for row in &rows {
+                assert_eq!(UnicodeWidthStr::width(row.as_str()), 80, "{row:?}");
+            }
+            assert!(rows[1].starts_with("│ before "), "{:?}", rows[1]);
+            rows[4].clone()
+        };
+        let row = header(&mut state);
+        assert!(row.starts_with("│   │ a0 "), "{row:?}");
+        assert!(row.ends_with("›│"), "{row:?}");
+        assert!(screen_text(&mut state)[23].contains("←/→ scroll"));
+
+        key(&mut state, KeyCode::Left);
+        assert_eq!(state.h_offset, 0);
+        key(&mut state, KeyCode::Right);
+        let row = header(&mut state);
+        assert!(row.starts_with("│‹") && row.ends_with("›│"), "{row:?}");
+
+        for _ in 0..50 {
+            key(&mut state, KeyCode::Char('>'));
+        }
+        let row = header(&mut state);
+        assert!(row.starts_with("│‹") && row.contains(" a9 "), "{row:?}");
+        assert!(row.ends_with("│ │"), "{row:?}");
+
+        // The way back starts at once
+        let end = state.h_offset;
+        key(&mut state, KeyCode::Left);
+        assert_eq!(state.h_offset, end - H_KEY_STEP as usize);
+    }
+
+    #[test]
+    fn wide_diagrams_scroll() {
+        let nodes: Vec<String> = (0..12).map(|i| format!("N{i}[Node number {i}]")).collect();
+        let doc = format!("```mermaid\ngraph LR\n{}\n```", nodes.join(" --> "));
+        let mut state = make_state(&[], &doc, None);
+        assert!(state.max_h_offset() > 0);
+        assert!(!screen_text(&mut state).concat().contains("Node number 11"));
+        for _ in 0..100 {
+            key(&mut state, KeyCode::Right);
+        }
+        assert!(screen_text(&mut state).concat().contains("Node number 11"));
+    }
+
+    #[test]
+    fn nothing_scrolls_sideways_without_a_wide_block() {
+        let mut state = make_state(&[], &format!("{}\n\n| a |\n|--|", "word ".repeat(90)), None);
+        key(&mut state, KeyCode::Right);
+        assert_eq!(state.h_offset, 0);
+        assert!(!screen_text(&mut state)[23].contains("scroll"));
+    }
+
+    #[test]
+    fn mouse_positions_follow_the_sideways_scroll() {
+        let mut state = make_state(&[], &wide_table(), None);
+        for _ in 0..50 {
+            key(&mut state, KeyCode::Right);
+        }
+        let row = 6;
+        let text = &screen_text(&mut state)[row];
+        let col = UnicodeWidthStr::width(&text[..text.find("b9").unwrap()]);
+        assert_eq!(state.link_at_position(row, col), Some("http://x"));
+        assert_eq!(state.link_at_position(row, col - 3), None);
+
+        let from = state.selection_pos_at(row, col).unwrap();
+        let to = state.selection_pos_at(row, col + 2).unwrap();
+        assert_eq!(select_text(&mut state, from, to), "b9");
+
+        // Dragging past the edge doesn't reach text that is out of view
+        state.h_offset = 0;
+        let line = &state.wrapped[row - 1];
+        let edge = state.selection_pos_clamped(row, 79).unwrap().1;
+        assert_eq!(line.col_at_char(edge), state.content_width());
+    }
+
+    #[test]
+    fn a_held_button_stops_the_sideways_scroll() {
+        let mut state = make_state(&[], &wide_table(), None);
+        handle_event(&mut state, mouse_down(4, 10));
+        handle_event(&mut state, mouse(MouseEventKind::ScrollRight, 4, 10));
+        assert_eq!(state.h_offset, 0);
+        handle_event(&mut state, mouse_up(4, 10));
+        handle_event(&mut state, mouse(MouseEventKind::ScrollRight, 4, 10));
+        assert_eq!(state.h_offset, H_WHEEL_STEP as usize);
+    }
+
+    #[test]
+    fn search_scrolls_sideways_to_the_match() {
+        let mut state = make_state(&[], &wide_table(), None);
+        let search = |state: &mut ViewerState, text: &str| {
+            key(state, KeyCode::Char('/'));
+            for c in text.chars() {
+                key(state, KeyCode::Char(c));
+            }
+            key(state, KeyCode::Enter);
+            screen_text(state).concat()
+        };
+        assert!(search(&mut state, "b9").contains("b9"));
+        assert!(state.h_offset > 0);
+        assert!(search(&mut state, "b0").contains("b0"));
+    }
+
+    #[test]
+    fn slides_scroll_sideways_and_start_at_the_left() {
+        let mut state = make_state(&[], &format!("{0}\n---\n\n{0}", wide_table()), None);
+        state.slide_mode = true;
+        state.rebuild();
+        key(&mut state, KeyCode::Char('>'));
+        assert_eq!(
+            (state.current_slide, state.h_offset),
+            (0, H_KEY_STEP as usize)
+        );
+        key(&mut state, KeyCode::Right);
+        assert_eq!((state.current_slide, state.h_offset), (1, 0));
     }
 }
