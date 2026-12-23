@@ -147,13 +147,29 @@ Create `~/.config/mdterm/config.toml`:
 theme = "dark"          # "dark" or "light"
 line_numbers = false     # show line numbers in code blocks
 width = 0               # display width (0 = auto)
-theme_dark = "github-dark"   # Theme names for
-theme_light = "github-light" # each mode
+# theme_dark = "github-dark"    # custom theme file for dark mode
+# theme_light = "github-light"  # custom theme file for light mode
 ```
-Themes are storage in `~/.config/mdterm/themes` as `<theme>.toml`
-Theme samples can be found in `code/themes`
 
 CLI flags override config file settings.
+
+The config directory is `$XDG_CONFIG_HOME/mdterm` if `XDG_CONFIG_HOME` is set. Otherwise it is `~/.config/mdterm` on Linux, `~/Library/Application Support/mdterm` on macOS and `%APPDATA%\mdterm` on Windows.
+
+### Custom Themes
+
+`theme_dark` and `theme_light` name a file in the `themes` folder of the config directory, without the `.toml` extension. For example, `theme_dark = "dracula"` loads `themes/dracula.toml`. Ready-made themes are in this repository's [`themes`](themes) folder; copy the ones you want into place.
+
+A theme file sets colors as 6-digit hex values, with an optional leading `#`:
+
+```toml
+bg = "#282a36"
+h1 = "#ff79c6"
+syntect_theme = "base16-mocha.dark"  # syntax highlighting in code blocks
+```
+
+Any key you leave out keeps its built-in color. See a sample theme for all color keys. `syntect_theme` accepts `InspiredGitHub`, `Solarized (dark)`, `Solarized (light)`, `base16-eighties.dark`, `base16-mocha.dark`, `base16-ocean.dark` or `base16-ocean.light`.
+
+Unreadable files, unknown keys and invalid values are reported on stderr, and the built-in colors are used in their place.
 
 ## CLI Reference
 

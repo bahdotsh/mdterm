@@ -28,8 +28,8 @@ Twelve source files in `src/`:
 - **viewer.rs** — Interactive TUI with multiple view modes (Normal, Search, TOC, LinkPicker, FuzzyHeading, FilePicker, Help). Supports slide mode, auto-reload on file changes (via notify crate), multi-file switching, clipboard operations, regex search, overlay panels, and image rendering.
 - **file_picker.rs** — File picker model. Discovers Markdown files on a background thread (streamed over `mpsc`, drained by `poll()` on each event-loop tick), scores them with fuzzy subsequence matching, and tracks selection. Also converts paths for display (sanitized) and for opening (exact).
 - **picker_overlay.rs** — Draws the file picker overlay.
-- **theme.rs** — Two complete themes (dark/light) with 40+ color fields including overlay, math, image, and line number colors.
-- **config.rs** — Loads `~/.config/mdterm/config.toml` for persistent settings (theme, line_numbers, width).
+- **theme.rs** — Two complete themes (dark/light) with 50+ color fields including overlay, math, image, and line number colors. `with_overrides()` applies a user theme file on top; new color fields must also be listed in `color_fields!`.
+- **config.rs** — Loads `~/.config/mdterm/config.toml` for persistent settings (theme, line_numbers, width, theme_dark, theme_light) and reads custom theme files from the `themes/` folder next to it.
 - **export.rs** — HTML export with inline CSS matching the current theme.
 - **image.rs** — Terminal image rendering with three protocols: Kitty (ID-based upload/placement), iTerm2 (inline image sequences), and Unicode half-block fallback. Fetches images on background threads via `std::sync::mpsc` (non-blocking — `start_fetch()` spawns a thread per URL, `poll_completed()` drains results each event-loop tick). Also handles downscaling, caching, and terminal cell metric detection.
 - **json.rs** — JSON file viewer. Parses JSON and renders it with semantic coloring (keys, strings, numbers, booleans, nulls) and indented structure.
