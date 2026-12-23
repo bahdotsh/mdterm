@@ -43,8 +43,12 @@ struct Cli {
     width: usize,
 
     /// Center the view when the terminal is wider than the display width
-    #[arg(long, short = 'c')]
+    #[arg(long, short = 'c', overrides_with = "no_center")]
     center: bool,
+
+    /// Don't center the view, if the config file does
+    #[arg(long, overrides_with = "center")]
+    no_center: bool,
 
     /// Slide mode (horizontal rules become slide separators)
     #[arg(long, short = 's')]
@@ -165,7 +169,7 @@ fn main() {
             slide_mode: cli.slides,
             line_numbers,
             width_override: if width > 0 { Some(width) } else { None },
-            center: cli.center || config.center,
+            center: cli.center || (config.center && !cli.no_center),
             keys,
             picker_root,
         };
@@ -244,4 +248,21 @@ fn current_dir_or_exit() -> PathBuf {
         eprintln!("Error reading current directory: {}", e);
         process::exit(1);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_center_flag_wins() {
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["mdterm"], args].concat()).unwrap();
+            (cli.center, cli.no_center)
+        };
+        assert_eq!(parse(&[]), (false, false));
+        assert_eq!(parse(&["-c"]), (true, false));
+        assert_eq!(parse(&["--center", "--no-center"]), (false, true));
+        assert_eq!(parse(&["--no-center", "--center"]), (true, false));
+    }
 }

@@ -221,6 +221,7 @@ Options:
   -T, --theme <THEME>      Theme: dark or light
   -w, --width <WIDTH>      Maximum display width (0 = terminal width) [aliases: --max-width]
   -c, --center             Center the view when the terminal is wider than the display width
+      --no-center          Don't center the view, if the config file does
   -s, --slides             Slide mode (--- as slide separators)
   -l, --line-numbers       Show line numbers in code blocks
       --export <FORMAT>    Export format (html)
