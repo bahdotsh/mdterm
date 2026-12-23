@@ -945,6 +945,11 @@ impl ImageCache {
         self.protocol
     }
 
+    #[cfg(test)]
+    pub fn set_protocol(&mut self, protocol: ImageProtocol) {
+        self.protocol = protocol;
+    }
+
     pub fn update_cell_aspect(&mut self) {
         let new = get_cell_metrics();
         if (new.aspect - self.cell_metrics.aspect).abs() > 0.01

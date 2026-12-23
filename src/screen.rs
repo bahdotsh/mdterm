@@ -19,6 +19,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const TAB_STOP: usize = 8;
 
+/// Stands for a part of an image in the Kitty protocol, see `image.rs`.
+const KITTY_PLACEHOLDER: char = '\u{10EEEE}';
+
 /// What the terminal currently shows, as far as we know.
 #[derive(Default)]
 pub struct Screen {
@@ -33,10 +36,12 @@ impl Screen {
     }
 
     /// Brings the terminal from the previous frame to `frame`, a complete
-    /// drawing of a `cols` x `rows` screen.
+    /// drawing of a `cols` x `rows` screen. `prelude` is sent as is before it,
+    /// for sequences that don't affect cells.
     pub fn present(
         &mut self,
         out: &mut impl Write,
+        prelude: &[u8],
         frame: &[u8],
         cols: u16,
         rows: u16,
@@ -55,10 +60,11 @@ impl Screen {
         };
         // Unknown until the write has succeeded.
         self.shown = None;
-        if !body.is_empty() {
+        if !prelude.is_empty() || !body.is_empty() {
             // A single write, so that the terminal is unlikely to paint halfway.
-            let mut bytes = Vec::with_capacity(body.len() + 16);
+            let mut bytes = Vec::with_capacity(prelude.len() + body.len() + 16);
             queue!(bytes, BeginSynchronizedUpdate)?;
+            bytes.extend_from_slice(prelude);
             bytes.extend_from_slice(&body);
             queue!(bytes, EndSynchronizedUpdate)?;
             out.write_all(&bytes)?;
@@ -78,6 +84,15 @@ enum Glyph {
     Cluster(Box<str>),
     /// The right half of the wide glyph in the cell before.
     WideTail,
+}
+
+impl Glyph {
+    /// Whether some terminals draw it in two columns, depending on their settings
+    /// for East Asian text. This includes box drawing characters. Not `▀`: images
+    /// made of it can't look right there, and are too large to position each one.
+    fn is_ambiguous(&self) -> bool {
+        matches!(self, Glyph::Char(c) if !c.is_ascii() && *c != '▀' && c.width() != c.width_cjk())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -131,7 +146,9 @@ impl Grid {
         };
         while let Some(c) = rest.chars().next() {
             rest = &rest[c.len_utf8()..];
-            if c != '\x1b' {
+            if c == KITTY_PLACEHOLDER {
+                return None;
+            } else if c != '\x1b' {
                 pen.put(c);
             } else if let Some(csi) = rest.strip_prefix('[') {
                 let end = csi.find(|c: char| ('\x40'..='\x7e').contains(&c))?;
@@ -159,10 +176,13 @@ impl Grid {
         // Where the terminal cursor is, if that is certain.
         let mut cursor = None;
         let mut style = &CellStyle::default();
+        // Whether the last glyph may have covered the cell after it as well.
+        let mut spilled = false;
 
         for (i, cell) in self.cells.iter().enumerate() {
             // Tails are painted together with the glyph they belong to.
-            if cell.glyph == Glyph::WideTail || prev.is_some_and(|p| p.cells[i] == *cell) {
+            let unchanged = prev.is_some_and(|p| p.cells[i] == *cell);
+            if cell.glyph == Glyph::WideTail || (unchanged && !std::mem::take(&mut spilled)) {
                 continue;
             }
             let (row, col) = (i / self.cols, i % self.cols);
@@ -178,10 +198,13 @@ impl Grid {
                 style = &cell.style;
             }
             let wide = col + 1 < self.cols && self.cells[i + 1].glyph == Glyph::WideTail;
-            // Terminals disagree on the width of these glyphs. Blank the cells
-            // first in case it draws fewer, and don't trust the cursor after.
-            let uncertain = wide || matches!(cell.glyph, Glyph::Cluster(_));
-            if uncertain {
+            // Terminals disagree on the width of these glyphs, so don't trust the
+            // cursor after. Blank the cells first in case it draws fewer, and
+            // repaint the next cell in case it draws more.
+            let cluster = matches!(cell.glyph, Glyph::Cluster(_));
+            let uncertain = wide || cluster || cell.glyph.is_ambiguous();
+            spilled = uncertain && !wide && col + 1 < self.cols;
+            if wide || cluster {
                 queue!(out, Print(if wide { "  " } else { " " }), at)?;
             }
             match &cell.glyph {
@@ -373,6 +396,12 @@ impl Pen {
     }
 }
 
+/// Whether `present` can diff `frame` instead of sending it in full.
+#[cfg(test)]
+pub fn can_diff(frame: &[u8], cols: usize, rows: usize) -> bool {
+    Grid::parse(frame, cols, rows).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,7 +428,9 @@ mod tests {
 
     fn present(screen: &mut Screen, frame: &str) -> String {
         let mut out = Vec::new();
-        screen.present(&mut out, frame.as_bytes(), 10, 2).unwrap();
+        screen
+            .present(&mut out, b"", frame.as_bytes(), 10, 2)
+            .unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -442,7 +473,9 @@ mod tests {
         let mut screen = Screen::default();
         present(&mut screen, "\x1b[1;1Hhello");
         let mut out = Vec::new();
-        screen.present(&mut out, b"\x1b[1;1Hhello", 12, 2).unwrap();
+        screen
+            .present(&mut out, b"", b"\x1b[1;1Hhello", 12, 2)
+            .unwrap();
         assert!(String::from_utf8(out).unwrap().contains("hello"));
 
         present(&mut screen, "\x1b[1;1Hhello");
@@ -457,6 +490,7 @@ mod tests {
             "\x1bPq#0\x1b\\",
             "\x1b]1337;File=inline=1:AA\x07",
             "\x1b}ic#1;1;/x\0",
+            "\u{10EEEE}\u{305}\u{305}",
         ] {
             let mut screen = Screen::default();
             present(&mut screen, "\x1b[1;1Hhello");
@@ -482,6 +516,30 @@ mod tests {
             assert_eq!(grid.cells[0].glyph, Glyph::Cluster(text.into()));
             assert_eq!(grid.cells[text.width()].glyph, Glyph::Char('|'), "{text}");
         }
+    }
+
+    #[test]
+    fn ambiguous_width_glyphs_do_not_shift_or_erase_what_follows() {
+        let mut screen = Screen::default();
+        present(&mut screen, "\x1b[1;1Ha-bc");
+        let out = present(&mut screen, "\x1b[1;1Ha─bc");
+        assert!(out.contains("\x1b[1;2H─\x1b[1;3Hb"), "{out:?}");
+        assert!(!out.contains('c'), "{out:?}");
+    }
+
+    #[test]
+    fn wide_glyph_in_the_last_columns_is_replaced_whole() {
+        let mut screen = Screen::default();
+        present(&mut screen, "\x1b[1;9H日\x1b[2;1Hnext");
+        let out = present(&mut screen, "\x1b[1;9Hab\x1b[2;1Hnext");
+        assert!(out.contains("\x1b[1;9Hab"), "{out:?}");
+        assert!(!out.contains("next"), "{out:?}");
+    }
+
+    /// crossterm writes colors like this when `NO_COLOR` is set.
+    #[test]
+    fn sgr_without_parameters_is_a_reset() {
+        assert_eq!(grid("\x1b[1mx\x1b[ma").cells[1].style, CellStyle::default());
     }
 
     #[test]
