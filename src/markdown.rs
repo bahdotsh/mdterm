@@ -8,6 +8,7 @@ use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 use unicode_width::UnicodeWidthStr;
 
+use crate::ansi::{self, Sgr};
 use crate::diagram;
 use crate::highlight::{self, Marker};
 use crate::style::{
@@ -31,6 +32,11 @@ struct Renderer<'a> {
     highlight_depth: usize,
     /// Highlight delimiters not reached yet, in source order
     highlight_markers: std::iter::Peekable<std::vec::IntoIter<Marker>>,
+    /// Where the source had ANSI escape sequences, and the ones not reached yet
+    ansi_changes: &'a [ansi::Change],
+    ansi_pending: &'a [ansi::Change],
+    /// Colors and attributes set by the escape sequences so far
+    ansi: Sgr,
 
     // Block state
     heading_level: Option<HeadingLevel>,
@@ -39,6 +45,8 @@ struct Renderer<'a> {
     in_code_block: bool,
     code_block_lang: String,
     code_block_content: String,
+    /// Offsets in `code_block_content` where the escape sequences change style
+    code_block_ansi: Vec<(usize, Sgr)>,
     code_block_id: usize,
 
     // List state
@@ -113,12 +121,16 @@ impl<'a> Renderer<'a> {
             strikethrough: false,
             highlight_depth: 0,
             highlight_markers: Vec::new().into_iter().peekable(),
+            ansi_changes: &[],
+            ansi_pending: &[],
+            ansi: Sgr::default(),
             heading_level: None,
             heading_text: String::new(),
             in_blockquote: false,
             in_code_block: false,
             code_block_lang: String::new(),
             code_block_content: String::new(),
+            code_block_ansi: Vec::new(),
             code_block_id: 0,
             list_stack: Vec::new(),
             item_has_nested_list: false,
@@ -196,8 +208,48 @@ impl<'a> Renderer<'a> {
             style.italic = true;
         }
         style.bg = self.highlight_bg();
+        self.ansi.apply(&mut style, self.theme);
 
         style
+    }
+
+    /// Takes on the escape sequences the source had up to `offset`.
+    fn advance_ansi(&mut self, offset: usize) {
+        while let Some((change, rest)) = self.ansi_pending.split_first()
+            && change.offset <= offset
+        {
+            self.ansi = change.sgr;
+            self.ansi_pending = rest;
+        }
+    }
+
+    /// Offset of the next escape sequences if they are before `end`.
+    fn next_ansi_change(&self, end: usize) -> Option<usize> {
+        let offset = self.ansi_pending.first()?.offset;
+        (offset < end).then_some(offset)
+    }
+
+    /// Adds the text of a code block, noting where escape sequences style it.
+    fn push_code_text(&mut self, text: &str, source_range: std::ops::Range<usize>) {
+        let base = self.code_block_content.len();
+        fn note(at: usize, sgr: Sgr, noted: &mut Vec<(usize, Sgr)>) {
+            if noted.last().map_or(Sgr::default(), |&(_, last)| last) != sgr {
+                noted.push((at, sgr));
+            }
+        }
+        note(base, self.ansi, &mut self.code_block_ansi);
+        // Offsets in the text are offsets in the source only if the two match
+        if self.source.get(source_range.clone()) == Some(text) {
+            while let Some(offset) = self.next_ansi_change(source_range.end) {
+                self.advance_ansi(offset);
+                note(
+                    base + offset.saturating_sub(source_range.start),
+                    self.ansi,
+                    &mut self.code_block_ansi,
+                );
+            }
+        }
+        self.code_block_content.push_str(text);
     }
 
     fn highlight_bg(&self) -> Option<Color> {
@@ -358,6 +410,9 @@ impl<'a> Renderer<'a> {
     fn emit_code_block(&mut self) {
         let lang = self.code_block_lang.trim().to_string();
         let code = std::mem::take(&mut self.code_block_content);
+        let code_ansi = std::mem::take(&mut self.code_block_ansi);
+        let mut overlay = ansi::Overlay::new(&code_ansi);
+        let mut code_offset = 0;
         let code_bg = self.theme.code_bg;
         let border_fg = self.theme.code_border;
         let label_fg = self.theme.code_label;
@@ -495,31 +550,28 @@ impl<'a> Renderer<'a> {
             }
 
             let mut has_content = false;
-            if let Ok(ranges) = highlighter.highlight_line(line_str, self.syntax_set) {
-                for (syn_style, text) in ranges {
-                    let trimmed = text.trim_end_matches('\n').trim_end_matches('\r');
-                    if !trimmed.is_empty() {
-                        char_count += UnicodeWidthStr::width(trimmed);
-                        let mut style = syntect_to_style(syn_style);
-                        style.bg = Some(code_bg);
-                        spans.push(StyledSpan {
-                            text: trimmed.to_string(),
-                            style,
-                        });
-                        has_content = true;
-                    }
+            let ranges = match highlighter.highlight_line(line_str, self.syntax_set) {
+                Ok(ranges) => ranges.into_iter().map(|(s, t)| (Some(s), t)).collect(),
+                Err(_) => vec![(None, line_str)],
+            };
+            let mut range_offset = code_offset;
+            code_offset += line_str.len();
+            for (syn_style, text) in ranges {
+                let mut base = syn_style.map(syntect_to_style).unwrap_or_default();
+                base.bg = Some(code_bg);
+                let trimmed = text.trim_end_matches('\n').trim_end_matches('\r');
+                // Colors from escape sequences go over the syntax highlighting
+                for (piece, sgr) in overlay.split(range_offset, trimmed) {
+                    char_count += UnicodeWidthStr::width(piece);
+                    let mut style = base.clone();
+                    sgr.apply(&mut style, self.theme);
+                    spans.push(StyledSpan {
+                        text: piece.to_string(),
+                        style,
+                    });
+                    has_content = true;
                 }
-            } else {
-                let trimmed = line_str.trim_end_matches('\n').trim_end_matches('\r');
-                char_count = UnicodeWidthStr::width(trimmed);
-                spans.push(StyledSpan {
-                    text: trimmed.to_string(),
-                    style: Style {
-                        bg: Some(code_bg),
-                        ..Default::default()
-                    },
-                });
-                has_content = true;
+                range_offset += text.len();
             }
             if !has_content {
                 spans.push(empty_code_content(code_bg));
@@ -874,12 +926,42 @@ impl<'a> Renderer<'a> {
 
     /// Renders a text event, turning the highlight delimiters in it into style.
     fn process_text(&mut self, text: &str, source_range: std::ops::Range<usize>) {
+        if self.in_code_block {
+            self.push_code_text(text, source_range);
+            return;
+        }
+        // Offsets in the text are offsets in the source only if the two match
+        let verbatim = self.source.get(source_range.clone()) == Some(text);
         let mut rest = text;
         let mut pos = source_range.start;
-        while let Some(marker) = self
-            .highlight_markers
-            .next_if(|m| m.offset < source_range.end)
-        {
+        loop {
+            let marker = self
+                .highlight_markers
+                .peek()
+                .map(|m| m.offset)
+                .filter(|&offset| offset < source_range.end);
+            let change = self.next_ansi_change(source_range.end).filter(|_| verbatim);
+            // Escape sequences in front of a delimiter come before it
+            if let Some(offset) = change
+                && marker.is_none_or(|marker| offset <= marker)
+            {
+                let split = offset
+                    .checked_sub(pos)
+                    .and_then(|at| rest.split_at_checked(at));
+                if let Some((before, after)) = split {
+                    self.push_text(before);
+                    rest = after;
+                    pos = offset;
+                }
+                self.advance_ansi(offset);
+                continue;
+            }
+            let Some(marker) = self
+                .highlight_markers
+                .next_if(|m| m.offset < source_range.end)
+            else {
+                break;
+            };
             // Text that contains a marker is identical to its source
             let split = marker
                 .offset
@@ -923,8 +1005,6 @@ impl<'a> Renderer<'a> {
                 text: text.to_string(),
                 style,
             });
-        } else if self.in_code_block {
-            self.code_block_content.push_str(text);
         } else if self.in_link {
             let mut style = self.current_style();
             style.fg = Some(self.theme.link);
@@ -944,6 +1024,7 @@ impl<'a> Renderer<'a> {
     }
 
     fn process(&mut self, event: Event, source_range: std::ops::Range<usize>) {
+        self.advance_ansi(source_range.start);
         match event {
             Event::Start(Tag::Paragraph) => {}
             Event::End(TagEnd::Paragraph) => {
@@ -1099,6 +1180,7 @@ impl<'a> Renderer<'a> {
                     CodeBlockKind::Indented => String::new(),
                 };
                 self.code_block_content.clear();
+                self.code_block_ansi.clear();
             }
             Event::End(TagEnd::CodeBlock) => {
                 self.emit_code_block();
@@ -1289,11 +1371,12 @@ impl<'a> Renderer<'a> {
                     bg: Some(code_bg),
                     ..Default::default()
                 };
-                let code_style = Style {
+                let mut code_style = Style {
                     fg: Some(self.theme.inline_code_fg),
                     bg: Some(code_bg),
                     ..Default::default()
                 };
+                self.ansi.apply(&mut code_style, self.theme);
                 if self.in_table {
                     self.table_cell_spans.push(StyledSpan {
                         text: "`".to_string(),
@@ -1349,9 +1432,10 @@ impl<'a> Renderer<'a> {
 
                 // Record the byte offset of `[` in the source so toggle_task
                 // can modify the file at the exact position without re-parsing.
+                // The file still has the escape sequences taken out of `source`.
                 let bracket_pos = self.source[source_range.clone()]
                     .find('[')
-                    .map(|p| source_range.start + p);
+                    .map(|p| ansi::original_offset(self.ansi_changes, source_range.start + p));
                 self.current_task_bracket_pos = bracket_pos;
                 self.current_task_checked = Some(checked);
 
@@ -1946,6 +2030,10 @@ pub fn render_with(
     line_numbers: bool,
     syntect_res: &SyntectRes,
 ) -> (Vec<Line>, DocumentInfo) {
+    // Colored command output: the parser gets the text, the renderer the colors
+    let stripped = ansi::strip(input);
+    let input = stripped.text.as_ref();
+
     let mut renderer = Renderer::new(
         input,
         width,
@@ -1954,6 +2042,9 @@ pub fn render_with(
         &syntect_res.syntax_set,
         &syntect_res.theme_set,
     );
+
+    renderer.ansi_changes = &stripped.changes;
+    renderer.ansi_pending = &stripped.changes;
 
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -1999,6 +2090,129 @@ mod tests {
 
     fn line_text(line: &Line) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    // ── ANSI escape sequences ───────────────────────────────────────────────
+
+    /// The style of the first span that has `text`.
+    fn style_of(lines: &[Line], text: &str) -> Style {
+        lines
+            .iter()
+            .flat_map(|l| &l.spans)
+            .find(|s| s.text == text)
+            .unwrap_or_else(|| panic!("no span {text:?}"))
+            .style
+            .clone()
+    }
+
+    fn ansi(index: u8) -> Option<Color> {
+        Some(Color::AnsiValue(index))
+    }
+
+    #[test]
+    fn ansi_sequences_style_text_and_are_not_shown() {
+        let theme = Theme::dark();
+        let (lines, _) = render_test(concat!(
+            "# \x1b[35mTitle\x1b[0m\n\n",
+            "plain \x1b[31mred\x1b[0m \x1b[1;4;38;5;208morange\x1b[m ",
+            "**\x1b[32mgreen\x1b[39m strong** \x1b]0;title\x07\x1b[2Kend\n",
+        ));
+        let text: String = lines.iter().map(line_text).collect();
+        assert!(!text.contains(['\x1b', '\x07']));
+        assert!(text.contains("plain red orange green strong end"), "{text}");
+
+        assert_eq!(style_of(&lines, "Title").fg, ansi(5));
+        assert!(style_of(&lines, "Title").bold);
+        assert_eq!(style_of(&lines, "plain ").fg, Some(theme.fg));
+        assert_eq!(style_of(&lines, "red").fg, ansi(1));
+        let orange = style_of(&lines, "orange");
+        assert_eq!(orange.fg, ansi(208));
+        assert!(orange.bold && orange.underline);
+        let green = style_of(&lines, "green");
+        assert_eq!(green.fg, ansi(2));
+        assert!(green.bold);
+        assert_eq!(style_of(&lines, " strong").fg, Some(theme.fg));
+        assert_eq!(style_of(&lines, "end").fg, Some(theme.fg));
+    }
+
+    #[test]
+    fn ansi_sequences_do_not_change_how_markdown_parses() {
+        // Their brackets are not link text, and they don't split delimiters
+        let (lines, _) = render_test("\x1b[1mbold\x1b[0m](x) *\x1b[31ma\x1b[0m* =\x1b[0m=b==");
+        assert_eq!(line_text(&lines[0]), "bold](x) a b");
+        assert!(style_of(&lines, "a").italic);
+        assert!(style_of(&lines, "bold").link_url.is_none());
+        assert_eq!(highlighted("=\x1b[0m=b=="), "[b]");
+    }
+
+    #[test]
+    fn ansi_colors_last_until_reset() {
+        let (lines, _) = render_test("a \x1b[31mb\nc\n\n- d\n\n> e\x1b[0m f\n");
+        for text in ["b", "c", "d", "e"] {
+            assert_eq!(style_of(&lines, text).fg, ansi(1), "{text}");
+        }
+        assert_ne!(style_of(&lines, " f").fg, ansi(1));
+        // Frame such as list bullets and quote bars keeps its own color
+        for span in lines.iter().flat_map(|l| &l.spans) {
+            if span.style.decoration {
+                assert_ne!(span.style.fg, ansi(1), "{:?}", span.text);
+            }
+        }
+    }
+
+    #[test]
+    fn ansi_colors_go_over_code_highlighting() {
+        let theme = Theme::dark();
+        let source = "```rust\nlet a = 1;\n\x1b[31mlet\x1b[0m b = \x1b[42m2\x1b[0m;\n```\n\ntext";
+        let (lines, info) = render_test(source);
+        assert_eq!(info.code_blocks[0].content, "let a = 1;\nlet b = 2;\n");
+
+        let lets: Vec<&StyledSpan> = lines
+            .iter()
+            .flat_map(|l| &l.spans)
+            .filter(|s| s.text == "let")
+            .collect();
+        assert_eq!(lets.len(), 2);
+        assert_ne!(lets[0].style.fg, ansi(1));
+        assert_eq!(lets[1].style.fg, ansi(1));
+        assert_eq!(lets[1].style.bg, Some(theme.code_bg));
+        assert_eq!(style_of(&lines, "2").bg, ansi(2));
+        assert_eq!(style_of(&lines, "1").bg, Some(theme.code_bg));
+        // The escape sequences take no room in the box
+        let widths: Vec<usize> = lines[..4].iter().map(Line::display_width).collect();
+        assert!(widths.iter().all(|&w| w == widths[0]), "{widths:?}");
+        assert_eq!(style_of(&lines, "text").fg, Some(theme.fg));
+    }
+
+    #[test]
+    fn ansi_color_set_before_a_code_block_reaches_into_it() {
+        let (lines, _) = render_test("\x1b[31mred\n\n```\ncode\n```\n");
+        assert_eq!(style_of(&lines, "code").fg, ansi(1));
+    }
+
+    #[test]
+    fn ansi_reverse_swaps_colors() {
+        let theme = Theme::dark();
+        let (lines, _) = render_test("\x1b[7ma\x1b[27m b");
+        assert_eq!(style_of(&lines, "a").fg, Some(theme.bg));
+        assert_eq!(style_of(&lines, "a").bg, Some(theme.fg));
+        assert_eq!(style_of(&lines, " b").bg, None);
+    }
+
+    #[test]
+    fn task_offsets_point_into_the_source_with_its_ansi_sequences() {
+        let source = "\x1b[1mTodo\x1b[0m\n\n- [ ] \x1b[31ma\x1b[0m\n- \x1b[32m[x]\x1b[0m b\n";
+        let (lines, _) = render_test(source);
+        let brackets: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| match l.meta {
+                LineMeta::TaskItem { bracket_offset, .. } => {
+                    Some(&source[bracket_offset..bracket_offset + 3])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(brackets, ["[ ]", "[x]"]);
     }
 
     // ── Highlight ───────────────────────────────────────────────────────────

@@ -31,6 +31,7 @@ A terminal-based Markdown viewer written in Rust. Renders Markdown files with sy
 - **Slide mode** — `--slides` treats `---` as slide separators for terminal presentations
 - **Auto-reload** — Automatically detects file changes and reloads (via inotify/FSEvents/kqueue)
 - **Stdin support** — Pipe markdown from any command: `curl ... | mdterm`
+- **ANSI colors** — Colors and text attributes from escape sequences in the input are kept, so colored command output stays colored: `git log --color | mdterm`. Other escape sequences are dropped
 - **Multiple files** — `mdterm a.md b.md`, switch with `Tab` / `Shift+Tab`
 - **HTML export** — `--export html` outputs themed, self-contained HTML
 - **Dark/light themes** — Toggle with `t`, or set via `--theme` / config file
