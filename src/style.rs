@@ -110,6 +110,9 @@ pub struct Line {
     /// counting a blockquote bar), and `wrap_lines` indents continuation lines
     /// by as much.
     pub hang: usize,
+    /// Set on the line with the marker of a list item or definition. Wrapping
+    /// keeps it on the first piece only.
+    pub starts_item: bool,
 }
 
 impl Line {
@@ -254,7 +257,10 @@ pub fn wrap_lines_with(lines: &[Line], width: usize, overflow: Overflow) -> Vec<
                 hang: line.hang,
                 ..Default::default()
             };
-            let wrapped = wrap_hanging(&content_line, inner_width);
+            let mut wrapped = wrap_hanging(&content_line, inner_width);
+            if let Some(first) = wrapped.first_mut() {
+                first.starts_item = line.starts_item;
+            }
             let prefix_span = StyledSpan {
                 text: BLOCKQUOTE_PREFIX.to_string(),
                 style: prefix_span.style,
@@ -266,6 +272,9 @@ pub fn wrap_lines_with(lines: &[Line], width: usize, overflow: Overflow) -> Vec<
             }
         } else {
             let mut wrapped = wrap_hanging(line, width);
+            if let Some(first) = wrapped.first_mut() {
+                first.starts_item = line.starts_item;
+            }
             // Propagate metadata to all wrapped lines for clickable types
             // (ListItem, Heading) so click-to-copy works on continuation lines.
             // Other types only propagate to the first line.

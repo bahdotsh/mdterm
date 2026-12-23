@@ -651,19 +651,41 @@ struct ReminderEntry {
 const REMINDER_TEXT_CHARS: usize = 240;
 
 /// Finds the labels in wrapped lines, each with the text that follows it up to
-/// the next label or the end of its paragraph. In a list, quote or table, the
-/// text ends with the line.
+/// the next label or the end of its paragraph, list item, definition or table
+/// cell. The text doesn't depend on where the lines were wrapped.
 fn collect_reminders(lines: &[Line]) -> Vec<ReminderEntry> {
     let mut entries: Vec<ReminderEntry> = Vec::new();
-    // The entry that text is still added to, and the label of the last span
+    // Whether text is still added to the last entry, and the label of the last
+    // span
     let mut open = false;
     let mut prev_label = None;
+    // Whether the last line was a block of its own, like a heading
+    let mut after_block = false;
     for (line_idx, line) in lines.iter().enumerate() {
-        let is_table = matches!(line.meta, LineMeta::Table);
-        if !matches!(line.meta, LineMeta::None) || line.spans.is_empty() {
-            open = false;
-            prev_label = None;
+        // An image has lines of its own, but the paragraph goes on after it
+        if matches!(line.meta, LineMeta::Image { .. }) {
+            continue;
         }
+        let is_table = matches!(line.meta, LineMeta::Table);
+        let is_block = !matches!(
+            line.meta,
+            LineMeta::None | LineMeta::ListItem { .. } | LineMeta::TaskItem { .. }
+        );
+        if let Some(gap) = &line.soft_wrap {
+            // Put back the whitespace that wrapping has dropped
+            if open && let Some(entry) = entries.last_mut() {
+                entry.text.push_str(gap);
+            }
+        } else {
+            if is_block || after_block || line.starts_item || line.spans.is_empty() {
+                open = false;
+            }
+            prev_label = None;
+            if open && let Some(entry) = entries.last_mut() {
+                entry.text.push(' ');
+            }
+        }
+        after_block = is_block;
         for span in &line.spans {
             if span.style.decoration {
                 // The rule between two cells of a table
@@ -689,10 +711,6 @@ fn collect_reminders(lines: &[Line]) -> Vec<ReminderEntry> {
             }
             prev_label = span.style.label;
         }
-        if open && let Some(entry) = entries.last_mut() {
-            entry.text.push(' ');
-        }
-        open &= matches!(line.meta, LineMeta::None);
     }
     for entry in &mut entries {
         let text = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -852,6 +870,19 @@ impl ViewerState {
 
     fn reminders_visible_entries(&self) -> usize {
         self.list_visible_entries(self.reminder_entries.len())
+    }
+
+    /// Keeps the selected reminder in the list and on screen, and the list free
+    /// of blank rows, after a key press, reload or resize.
+    fn clamp_reminders(&mut self) {
+        let count = self.reminder_entries.len();
+        let visible = self.reminders_visible_entries();
+        self.reminder_selected = self.reminder_selected.min(count.saturating_sub(1));
+        self.reminder_scroll = self
+            .reminder_scroll
+            .min(count.saturating_sub(visible))
+            .max((self.reminder_selected + 1).saturating_sub(visible))
+            .min(self.reminder_selected);
     }
 
     /// Rows a list overlay with `count` entries shows at once.
@@ -1305,6 +1336,10 @@ impl ViewerState {
         }
 
         self.reminder_entries = collect_reminders(&self.wrapped);
+        self.clamp_reminders();
+        if self.reminder_entries.is_empty() && self.mode == ViewMode::Reminders {
+            self.set_mode(ViewMode::Normal);
+        }
 
         // Build slide boundaries
         if self.slide_mode {
@@ -2807,8 +2842,8 @@ fn handle_normal(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) -> 
                     .position(|entry| entry.line_idx >= state.offset)
                     .unwrap_or(count - 1);
                 state.reminder_selected = selected;
-                let visible = state.reminders_visible_entries();
-                state.reminder_scroll = (selected + 1).saturating_sub(visible);
+                state.reminder_scroll = 0;
+                state.clamp_reminders();
                 state.set_mode(ViewMode::Reminders);
             }
         }
@@ -3197,9 +3232,6 @@ fn handle_reminders(state: &mut ViewerState, code: KeyCode) {
         return;
     }
 
-    // Clamp in case a reload shrunk the list while it is open
-    state.reminder_selected = state.reminder_selected.min(count - 1);
-
     let visible_entries = state.reminders_visible_entries();
 
     match code {
@@ -3232,12 +3264,7 @@ fn handle_reminders(state: &mut ViewerState, code: KeyCode) {
         _ => {}
     }
 
-    // Update scroll to keep selection visible
-    if state.reminder_selected >= state.reminder_scroll + visible_entries {
-        state.reminder_scroll = state.reminder_selected - visible_entries + 1;
-    } else if state.reminder_selected < state.reminder_scroll {
-        state.reminder_scroll = state.reminder_selected;
-    }
+    state.clamp_reminders();
 }
 
 fn handle_fuzzy(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) {
@@ -4577,8 +4604,9 @@ fn render_reminders_overlay(stdout: &mut impl Write, state: &ViewerState) -> io:
     let y_off = (viewport.saturating_sub(box_h)) / 2 + 1;
     let inner = box_w.saturating_sub(2);
 
-    let selected = state.reminder_selected.min(entries.len().saturating_sub(1));
+    let selected = state.reminder_selected;
     let title = format!(" Reminders ({}/{}) ", selected + 1, entries.len());
+    let title = crate::picker_overlay::truncate_end(&title, box_w.saturating_sub(3));
     let top_dashes = box_w.saturating_sub(3 + title.width());
 
     queue!(
@@ -4626,6 +4654,7 @@ fn render_reminders_overlay(stdout: &mut impl Write, state: &ViewerState) -> io:
             (theme.overlay_bg, theme.overlay_text)
         };
         let marker = if is_selected { " ▸ " } else { "   " };
+        let (label_fg, label_bg) = state.labels.colors(entry.label, theme);
         let word = format!("{}:", state.labels.word(entry.label));
         let word = crate::picker_overlay::truncate_end(&word, inner.saturating_sub(marker.width()));
         let gap = (word_w + 1).saturating_sub(word.width());
@@ -4640,8 +4669,8 @@ fn render_reminders_overlay(stdout: &mut impl Write, state: &ViewerState) -> io:
             SetBackgroundColor(row_bg),
             SetForegroundColor(row_fg),
             Print(marker),
-            SetBackgroundColor(state.labels.bg(entry.label, theme)),
-            SetForegroundColor(theme.label_fg),
+            SetBackgroundColor(label_bg),
+            SetForegroundColor(label_fg),
             Print(&word),
             SetBackgroundColor(row_bg),
             SetForegroundColor(row_fg),
@@ -4659,6 +4688,7 @@ fn render_reminders_overlay(stdout: &mut impl Write, state: &ViewerState) -> io:
         &[(&[Action::ScrollDown, Action::ScrollUp], "navigate")],
     );
     let footer = format!("{navigate}· Enter jump · Esc close ");
+    let footer = crate::picker_overlay::truncate_end(&footer, box_w.saturating_sub(3));
     let bot_dashes = box_w.saturating_sub(3 + footer.width());
 
     queue!(
@@ -7673,9 +7703,89 @@ mod tests {
         assert_eq!(state.mode, ViewMode::Reminders);
         state.content = "done".to_string();
         state.rebuild();
-        frame(&mut state);
-        key(&mut state, KeyCode::Down);
         assert_eq!(state.mode, ViewMode::Normal);
+    }
+
+    #[test]
+    fn reminder_text_does_not_depend_on_the_width() {
+        let long = "some text that is long enough to wrap on a narrow terminal";
+        for (doc, expected) in [
+            (format!("- TODO: {long}\n- next"), long.to_string()),
+            (format!("- [ ] TODO: {long}\n- [ ] next"), long.to_string()),
+            (format!("- TODO: {long}\n  - nested"), long.to_string()),
+            (format!("> - TODO: {long}\n> - next"), long.to_string()),
+            (format!("> TODO: {long}\n\nnext"), long.to_string()),
+            (format!("# TODO: {long}\nnext"), long.to_string()),
+            (
+                format!("Term\n: TODO: {long}\n: next {long}"),
+                long.to_string(),
+            ),
+            (
+                format!("- TODO: {long}  \n  {long}\n- next"),
+                format!("{long} {long}"),
+            ),
+            // Wrapping breaks a word that is too long without a space
+            (format!("TODO: {}", "x".repeat(100)), "x".repeat(100)),
+        ] {
+            let mut state = make_state(&[], &doc, None);
+            for cols in [200, 80, 30, 14] {
+                state.cols = cols;
+                state.rebuild();
+                let expected = vec![("TODO".to_string(), &*expected)];
+                assert_eq!(reminders(&state), expected, "{doc:?} at {cols} columns");
+            }
+        }
+    }
+
+    #[test]
+    fn reminder_text_goes_on_after_an_image() {
+        let state = make_state(&[], "TODO: see ![alt](i.png) end\n\nnext", None);
+        assert_eq!(reminders(&state), [("TODO".to_string(), "see alt end")]);
+
+        let state = make_state(&[], "- TODO: see ![alt](i.png)\n- ![b](i.png)", None);
+        assert_eq!(reminders(&state), [("TODO".to_string(), "see alt")]);
+    }
+
+    #[test]
+    fn open_reminders_follow_a_reload_and_a_resize() {
+        let mut state = make_state(&[], &"TODO: item\n\n".repeat(60), None);
+        key(&mut state, KeyCode::Char('r'));
+        key(&mut state, KeyCode::End);
+
+        // The selected entry stays on screen in a lower terminal
+        handle_event(&mut state, Event::Resize(80, 12));
+        let screen = screen_text(&mut state).join("\n");
+        assert!(screen.contains("▸ TODO: item"), "{screen}");
+
+        state.content = "TODO: a\n\nTODO: b\n\nTODO: c\n".to_string();
+        state.rebuild();
+        assert_eq!((state.reminder_selected, state.reminder_scroll), (2, 0));
+        let screen = screen_text(&mut state).join("\n");
+        assert!(screen.contains("Reminders (3/3)"), "{screen}");
+        assert!(screen.contains("▸ TODO: c"), "{screen}");
+    }
+
+    #[test]
+    fn reminders_overlay_keeps_its_borders_when_narrow() {
+        let escapes = regex::Regex::new("\x1b\\[[0-9;?]*[A-Za-z]").unwrap();
+        let moves = regex::Regex::new("\x1b\\[[0-9]+;[0-9]+H").unwrap();
+        for cols in [80, 44, 30, 20] {
+            let mut state = make_state(&[], "TODO: some long text to cut off", None);
+            state.cols = cols;
+            state.rebuild();
+            key(&mut state, KeyCode::Char('r'));
+
+            let mut out = Vec::new();
+            render_reminders_overlay(&mut out, &state).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            let widths: Vec<usize> = moves
+                .split(&out)
+                .skip(1)
+                .map(|row| escapes.replace_all(row, "").width())
+                .collect();
+            assert_eq!(widths.len(), 3);
+            assert!(widths.iter().all(|w| *w == widths[0]), "{cols}: {widths:?}");
+        }
     }
 
     #[test]

@@ -392,6 +392,7 @@ impl<'a> Renderer<'a> {
                 spans,
                 meta,
                 hang,
+                starts_item: has_marker,
                 ..Default::default()
             });
         }
