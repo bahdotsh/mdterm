@@ -4,6 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +13,9 @@ use std::time::{Duration, Instant};
 
 /// Upper bound on listed files, so that a scan of `/` cannot eat all memory.
 const MAX_ENTRIES: usize = 50_000;
+/// Upper bound on visited directories, so that a scan of a huge tree with few
+/// Markdown files ends too.
+const MAX_DIRS: usize = 200_000;
 /// How often the scan thread hands over what it has found so far.
 const BATCH_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -73,8 +77,10 @@ pub struct FilePickerState {
     entries: Vec<FileEntry>,
     matches: Vec<MatchEntry>,
     pub error: Option<String>,
-    /// True if the last scan stopped at `MAX_ENTRIES`.
+    /// True if the last scan hit `MAX_ENTRIES` or `MAX_DIRS`.
     pub truncated: bool,
+    /// `entries` is the result of a finished scan, not of an aborted one.
+    complete: bool,
     scan: Option<Scan>,
     /// The user (or `select_path`) chose this row, so it must stay selected
     /// when newly found files are sorted in around it.
@@ -99,6 +105,7 @@ impl FilePickerState {
             matches: Vec::new(),
             error: None,
             truncated: false,
+            complete: false,
             scan: None,
             pinned: false,
             pending_select: None,
@@ -107,18 +114,33 @@ impl FilePickerState {
         state
     }
 
-    /// Rescans the root. The current list stays usable until the scan is done.
+    /// Rescans the root. A complete list stays usable until the scan is done.
+    /// A partial one is dropped and streamed again, so that it cannot get stuck
+    /// at whatever the aborted scan had found.
     pub fn refresh(&mut self) {
+        let keep_list = self.complete && !self.entries.is_empty();
+        if !keep_list {
+            if self.pinned {
+                self.pending_select = self.selected_path();
+            }
+            self.entries.clear();
+            self.update_matches();
+        }
         let (tx, rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let root = self.root.clone();
         let flag = Arc::clone(&cancelled);
-        std::thread::spawn(move || scan_markdown_files(&root, &tx, &flag));
+        std::thread::spawn(move || scan_markdown_files(&root, &tx, &flag, MAX_ENTRIES, MAX_DIRS));
         self.scan = Some(Scan {
             rx,
             cancelled,
-            replacement: (!self.entries.is_empty()).then(Vec::new),
+            replacement: keep_list.then(Vec::new),
         });
+    }
+
+    /// Stops the running scan, if any. The next `refresh` starts over.
+    pub fn cancel_scan(&mut self) {
+        self.scan = None;
     }
 
     pub fn is_scanning(&self) -> bool {
@@ -146,6 +168,7 @@ impl FilePickerState {
                 Ok(ScanEvent::Done { truncated, error }) => {
                     self.truncated = truncated;
                     self.error = error;
+                    self.complete = true;
                     finished = true;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -235,9 +258,7 @@ impl FilePickerState {
 
     /// Selects `path` now, or once the running scan finds it.
     pub fn select_path(&mut self, path: &Path) -> bool {
-        // Entries sit under a canonical root and the scan does not follow
-        // directory symlinks, so only `path` itself needs resolving.
-        let wanted = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let wanted = listed_path(path).unwrap_or_else(|_| path.to_path_buf());
         if self.select_entry(&wanted) {
             self.pending_select = None;
             true
@@ -284,19 +305,27 @@ impl FilePickerState {
 
     fn update_matches(&mut self) {
         let query = normalize_for_match(self.input.trim());
+        let browsing = query.is_empty();
         let entries = &self.entries;
         self.matches = entries
             .iter()
             .enumerate()
             .filter_map(|(entry_idx, entry)| {
-                fuzzy_score(&entry.key, &query).map(|score| MatchEntry { entry_idx, score })
+                let score = if browsing {
+                    // Files near the root first.
+                    -(entry.key.iter().filter(|&&c| c == '/').count() as i64)
+                } else {
+                    fuzzy_score(&entry.key, &query)?
+                };
+                Some(MatchEntry { entry_idx, score })
             })
             .collect();
-        // Best score first, then shorter paths, then by name.
+        // Best score first, then shorter paths (only if searching), then by name.
+        let len = |entry: &FileEntry| if browsing { 0 } else { entry.key.len() };
         self.matches.sort_by(|a, b| {
             let (ea, eb) = (&entries[a.entry_idx], &entries[b.entry_idx]);
-            (Reverse(a.score), ea.key.len())
-                .cmp(&(Reverse(b.score), eb.key.len()))
+            (Reverse(a.score), len(ea))
+                .cmp(&(Reverse(b.score), len(eb)))
                 .then_with(|| ea.key.cmp(&eb.key))
                 .then_with(|| ea.display.cmp(&eb.display))
         });
@@ -320,10 +349,18 @@ impl FilePickerState {
 
 // ── Discovery ───────────────────────────────────────────────────────────────
 
-/// Walks `root` breadth-first, so files near the root show up first.
-fn scan_markdown_files(root: &Path, tx: &Sender<ScanEvent>, cancelled: &AtomicBool) {
+/// Walks `root` breadth-first, so files near the root show up first and are
+/// the ones that remain if a limit is hit.
+fn scan_markdown_files(
+    root: &Path,
+    tx: &Sender<ScanEvent>,
+    cancelled: &AtomicBool,
+    max_entries: usize,
+    max_dirs: usize,
+) {
     let mut batch = Vec::new();
     let mut found = 0;
+    let mut dirs = 1;
     let mut last_sent = Instant::now();
     let mut error = None;
     let mut truncated = false;
@@ -351,14 +388,20 @@ fn scan_markdown_files(root: &Path, tx: &Sender<ScanEvent>, cancelled: &AtomicBo
             let path = child.path();
             if file_type.is_dir() {
                 if !is_ignored_dir(&path) {
-                    queue.push_back(path);
+                    // Counted when queued, so this bounds the queue as well.
+                    if dirs < max_dirs {
+                        dirs += 1;
+                        queue.push_back(path);
+                    } else {
+                        truncated = true;
+                    }
                 }
             } else if is_markdown_file(&path)
                 // Symlinked files are listed. Symlinked directories are not
                 // followed, they can form cycles.
                 && (file_type.is_file() || (file_type.is_symlink() && path.is_file()))
             {
-                if found == MAX_ENTRIES {
+                if found == max_entries {
                     truncated = true;
                     break 'walk;
                 }
@@ -469,6 +512,24 @@ fn normalize_for_match(value: &str) -> Vec<char> {
 /// invalid UTF-8 and control characters are replaced.
 pub fn display_path(path: &Path) -> String {
     sanitize_for_terminal(&simplify_windows_path(&path.to_string_lossy()))
+}
+
+/// Resolves `path` to the spelling the scan lists it under. The root is
+/// canonical and directory symlinks are not followed, but symlinked files are
+/// listed under their own name, so a final symlink must stay unresolved.
+pub fn listed_path(path: &Path) -> io::Result<PathBuf> {
+    if path.is_symlink()
+        && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+    {
+        // The parent of a bare `link.md` is an empty path.
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        return Ok(parent.canonicalize()?.join(name));
+    }
+    path.canonicalize()
 }
 
 /// Returns the path as a string that still opens the same file, relative to
@@ -614,11 +675,11 @@ mod tests {
         assert_eq!(
             listed(&scanned(&tree.0)),
             [
-                "README.MD",
-                "target/doc.md",
                 "notes.markdown",
-                "hello/world/a.md",
+                "README.MD",
                 ".github/CONTRIBUTING.md",
+                "target/doc.md",
+                "hello/world/a.md",
             ]
         );
     }
@@ -699,6 +760,54 @@ mod tests {
         picker.wait_for_scan();
         assert_eq!(listed(&picker), ["a.md", "b.md", "c.md"]);
         assert_eq!(picker.selected_path(), Some(tree.0.join("c.md")));
+    }
+
+    #[test]
+    fn refresh_after_an_aborted_scan_streams_again() {
+        let tree = TestTree::new(&["a.md", "b.md"]);
+        let mut picker = FilePickerState::new(&tree.0);
+        // An aborted scan that had only found one file, which is selected.
+        picker.cancel_scan();
+        picker.entries = vec![FileEntry::new(&tree.0, tree.0.join("b.md"))];
+        picker.update_matches();
+        picker.move_home();
+
+        picker.refresh();
+        assert!(picker.scan.as_ref().unwrap().replacement.is_none());
+        assert_eq!(picker.total_count(), 0);
+        picker.wait_for_scan();
+        assert_eq!(listed(&picker), ["a.md", "b.md"]);
+        assert_eq!(picker.selected_path(), Some(tree.0.join("b.md")));
+
+        // Aborting a rescan does not lose the complete list.
+        picker.refresh();
+        picker.cancel_scan();
+        picker.refresh();
+        assert!(picker.scan.as_ref().unwrap().replacement.is_some());
+        assert_eq!(listed(&picker), ["a.md", "b.md"]);
+    }
+
+    /// Runs a scan with the given limits: number of files, and `truncated`.
+    fn limited_scan(root: &Path, max_entries: usize, max_dirs: usize) -> (usize, bool) {
+        let (tx, rx) = mpsc::channel();
+        scan_markdown_files(root, &tx, &AtomicBool::new(false), max_entries, max_dirs);
+        drop(tx);
+        let mut found = 0;
+        for event in rx {
+            match event {
+                ScanEvent::Batch(batch) => found += batch.len(),
+                ScanEvent::Done { truncated, .. } => return (found, truncated),
+            }
+        }
+        panic!("scan ended without a result");
+    }
+
+    #[test]
+    fn scan_stops_at_its_limits() {
+        let tree = TestTree::new(&["a.md", "x/b.md", "x/y/c.md"]);
+        assert_eq!(limited_scan(&tree.0, 3, 3), (3, false));
+        assert_eq!(limited_scan(&tree.0, 2, 3), (2, true));
+        assert_eq!(limited_scan(&tree.0, 3, 2), (2, true));
     }
 
     #[test]

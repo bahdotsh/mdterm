@@ -19,7 +19,7 @@ use crossterm::{
 
 use unicode_width::UnicodeWidthStr;
 
-use crate::file_picker::{FilePickerState, openable_path, sanitize_for_terminal};
+use crate::file_picker::{FilePickerState, listed_path, openable_path, sanitize_for_terminal};
 use crate::markdown::SyntectRes;
 use crate::style::{DocumentInfo, Line, LineMeta, StyledSpan, wrap_lines};
 use crate::theme::Theme;
@@ -358,7 +358,8 @@ struct ViewerState {
 
     // File picker
     file_picker: Option<FilePickerState>,
-    /// The directory was given on the command line, so `p` always returns to it.
+    /// The viewer was started on a directory (given or the working directory),
+    /// so `p` always returns to it.
     file_picker_root_fixed: bool,
 
     // Slide mode
@@ -538,7 +539,7 @@ impl ViewerState {
         // Resolve first: the parent of a bare `README.md` is an empty path.
         let current = self
             .current_path()
-            .and_then(|path| Path::new(path).canonicalize().ok());
+            .and_then(|path| listed_path(Path::new(path)).ok());
 
         let reusable = self.file_picker.as_ref().is_some_and(|picker| {
             self.file_picker_root_fixed
@@ -569,34 +570,42 @@ impl ViewerState {
         self.dirty = true;
     }
 
+    /// Leaves the file picker. Nobody is waiting for its scan any more.
+    fn close_file_picker(&mut self) {
+        if let Some(picker) = self.file_picker.as_mut() {
+            picker.cancel_scan();
+        }
+        self.mode = ViewMode::Normal;
+    }
+
     /// Opens `path`, reusing its entry in the file list if there is one, and
     /// records the previous position for Backspace. On failure nothing changes.
-    fn open_path(&mut self, path: &Path) -> bool {
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    fn open_path(&mut self, path: &Path) -> io::Result<()> {
         let previous = self.current_file_idx.map(|idx| (idx, self.offset));
         // Compare canonical paths to match relative and absolute spellings.
+        let canonical = path.canonicalize()?;
         let existing = (0..self.files.len()).find(|&idx| {
             !self.is_stdin(idx)
                 && Path::new(&self.files[idx])
                     .canonicalize()
                     .is_ok_and(|file| file == canonical)
         });
-        if let Some(idx) = existing {
-            if !self.switch_file(idx) {
-                return false;
-            }
-        } else {
-            let Some(path) = openable_path(&canonical) else {
-                return false;
+        if existing.is_none() || existing != self.current_file_idx {
+            let file = match existing {
+                Some(idx) => self.files[idx].clone(),
+                None => openable_path(&listed_path(path)?).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "path is not valid UTF-8")
+                })?,
             };
-            let Ok(content) = std::fs::read_to_string(&path) else {
-                return false;
-            };
-            self.files.push(path);
-            self.show_file(self.files.len() - 1, content);
+            let content = std::fs::read_to_string(&file)?;
+            let idx = existing.unwrap_or_else(|| {
+                self.files.push(file);
+                self.files.len() - 1
+            });
+            self.show_file(idx, content);
         }
         self.nav_history.extend(previous);
-        true
+        Ok(())
     }
 
     fn max_offset(&self) -> usize {
@@ -615,7 +624,9 @@ impl ViewerState {
         let saved_offset = self.offset;
 
         let cw = self.content_width();
-        let (lines, doc_info) = if self.filename.ends_with(".json") {
+        // Without a document, `filename` is a directory that may end in anything.
+        let is_json = self.current_file_idx.is_some() && self.filename.ends_with(".json");
+        let (lines, doc_info) = if is_json {
             // Parse once and cache
             if self.cached_json.is_none() {
                 match serde_json::from_str(&self.content) {
@@ -2117,12 +2128,13 @@ fn dispatch_link(state: &mut ViewerState, url: &str) {
         navigate_to_anchor(state, anchor);
     } else if let Some(resolved) = resolve_local_link(state, url) {
         let (path, anchor) = resolved;
-        if state.open_path(Path::new(&path)) {
-            if let Some(anchor) = anchor {
-                navigate_to_anchor(state, &anchor);
+        match state.open_path(Path::new(&path)) {
+            Ok(()) => {
+                if let Some(anchor) = anchor {
+                    navigate_to_anchor(state, &anchor);
+                }
             }
-        } else {
-            state.set_toast(format!("Failed to open: {}", url));
+            Err(e) => state.set_toast(format!("Failed to open {}: {}", url, e)),
         }
     } else {
         state.set_toast(format!("Blocked: unsupported URL scheme in '{}'", url));
@@ -2338,11 +2350,13 @@ fn handle_file_picker(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers
             if state.current_file_idx.is_none() {
                 return true;
             }
-            state.mode = ViewMode::Normal;
+            state.close_file_picker();
         }
         KeyCode::Enter => match picker.selected_path() {
-            Some(path) if state.open_path(&path) => state.mode = ViewMode::Normal,
-            Some(_) => state.set_toast("Failed to open file"),
+            Some(path) => match state.open_path(&path) {
+                Ok(()) => state.close_file_picker(),
+                Err(e) => state.set_toast(format!("Failed to open: {e}")),
+            },
             None => state.set_toast("No file selected"),
         },
         KeyCode::Down => picker.move_down(1),
@@ -4698,15 +4712,71 @@ mod tests {
 
     #[test]
     fn picker_opens_for_a_bare_relative_file_name() {
-        // Tests run in the package root.
-        let mut state = make_state(&[PathBuf::from("README.md")], "", None);
+        // Tests run in the package root. Only the root matters here, so do not
+        // wait for a scan of the whole repository.
+        let mut state = make_state(&[PathBuf::from("Cargo.toml")], "", None);
+        state.open_file_picker();
+        assert_eq!(
+            state.file_picker.as_ref().unwrap().root,
+            Path::new(".").canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn leaving_the_picker_stops_its_scan() {
+        let tree = TestTree::new(&["a.md"]);
+        let mut state = make_state(&[tree.0.join("a.md")], "a.md", None);
+        for code in [KeyCode::Esc, KeyCode::Enter] {
+            key(&mut state, KeyCode::Char('p'));
+            // Not polled, so the scan counts as running until it is dropped.
+            state.file_picker.as_mut().unwrap().refresh();
+            handle_event(
+                &mut state,
+                Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE)),
+            );
+            assert_eq!(state.mode, ViewMode::Normal);
+            assert!(!state.file_picker.as_ref().unwrap().is_scanning());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picker_finds_a_file_opened_through_a_symlink() {
+        let tree = TestTree::new(&["docs/a.md", "other/real.md"]);
+        let link = tree.0.join("docs/link.md");
+        std::os::unix::fs::symlink(tree.0.join("other/real.md"), &link).unwrap();
+        let mut state = make_state(&[tree.0.join("docs/a.md")], "", None);
+        state.open_path(&link).unwrap();
+        assert_eq!(state.content, "other/real.md");
         key(&mut state, KeyCode::Char('p'));
         let picker = state.file_picker.as_ref().unwrap();
-        assert!(picker.error.is_none());
-        assert_eq!(
-            picker.selected_path(),
-            Some(Path::new("README.md").canonicalize().unwrap())
-        );
+        assert_eq!(picker.root, tree.0.join("docs"));
+        assert_eq!(picker.selected_path(), Some(link));
+    }
+
+    // macOS file systems refuse such names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opening_a_non_utf8_path_says_why_it_failed() {
+        use std::os::unix::ffi::OsStrExt;
+        let tree = TestTree::new(&[]);
+        let name = std::ffi::OsStr::from_bytes(b"\xff.md");
+        std::fs::write(tree.0.join(name), "").unwrap();
+        let mut state = make_state(&[], "", Some(tree.0.clone()));
+        key(&mut state, KeyCode::Enter);
+        assert_eq!(state.mode, ViewMode::FilePicker);
+        assert!(state.toast.as_ref().unwrap().0.contains("not valid UTF-8"));
+    }
+
+    #[test]
+    fn directory_named_like_a_json_file_is_not_parsed() {
+        let tree = TestTree::new(&["data.json/a.md"]);
+        let root = tree.0.join("data.json");
+        let mut state = make_state(&[], "", Some(root.clone()));
+        state.filename = root.to_str().unwrap().to_string();
+        state.rebuild();
+        assert!(state.toast.is_none());
+        assert!(state.json_view.is_none());
     }
 
     #[test]
@@ -4717,17 +4787,17 @@ mod tests {
         key(&mut state, KeyCode::Char('p'));
         assert_eq!(root(&state), tree.0.join("docs"));
 
-        assert!(state.open_path(&tree.0.join("docs/sub/b.md")));
+        state.open_path(&tree.0.join("docs/sub/b.md")).unwrap();
         state.open_file_picker();
         assert_eq!(root(&state), tree.0.join("docs"));
 
-        assert!(state.open_path(&tree.0.join("other/c.md")));
+        state.open_path(&tree.0.join("other/c.md")).unwrap();
         state.open_file_picker();
         assert_eq!(root(&state), tree.0.join("other"));
 
         // A directory from the command line stays.
         let mut state = make_state(&[], "", Some(tree.0.join("docs")));
-        assert!(state.open_path(&tree.0.join("other/c.md")));
+        state.open_path(&tree.0.join("other/c.md")).unwrap();
         state.open_file_picker();
         assert_eq!(root(&state), tree.0.join("docs"));
     }
@@ -4737,8 +4807,8 @@ mod tests {
         let tree = TestTree::new(&["a.md", "bad.md"]);
         std::fs::write(tree.0.join("bad.md"), b"\xff\xfe").unwrap();
         let mut state = make_state(&[tree.0.join("a.md")], "a.md", None);
-        assert!(!state.open_path(&tree.0.join("bad.md")));
-        assert!(!state.open_path(&tree.0.join("missing.md")));
+        assert!(state.open_path(&tree.0.join("bad.md")).is_err());
+        assert!(state.open_path(&tree.0.join("missing.md")).is_err());
         assert_eq!(state.files.len(), 1);
         assert_eq!(state.current_file_idx, Some(0));
         assert_eq!(state.content, "a.md");
@@ -4763,7 +4833,7 @@ mod tests {
         let mut state = make_state(&[], "- [ ] from stdin", None);
         // No file to write to, so this only changes the document in memory.
         state.toggle_task(2, false);
-        assert!(state.open_path(&tree.0.join("a.md")));
+        state.open_path(&tree.0.join("a.md")).unwrap();
         assert_eq!(state.content, "a.md");
         key(&mut state, KeyCode::Backspace);
         assert_eq!(state.content, "- [x] from stdin");

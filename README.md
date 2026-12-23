@@ -117,7 +117,7 @@ mdterm README.md | less -R
 
 When launched without file arguments, mdterm opens a file picker rooted at the current directory. Passing a directory path opens the picker at that directory. Type to search across all nested `.md` and `.markdown` paths; the query is matched as a fuzzy subsequence, so a path like `hello/world/a.md` can be found with `hellrlda.md`.
 
-The directory is scanned in the background. Hidden directories (except `.github`), `node_modules` and Cargo `target` directories are skipped, and the list is limited to 50,000 files.
+The directory is scanned in the background. Hidden directories (except `.github`), `node_modules` and Cargo `target` directories are skipped, and the scan stops at 50,000 files or 200,000 directories.
 
 | Key | Action |
 |-----|--------|
