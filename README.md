@@ -163,7 +163,11 @@ center = false          # center the view when the terminal is wider than width
 
 CLI flags override config file settings.
 
-The config directory is `$XDG_CONFIG_HOME/mdterm` if `XDG_CONFIG_HOME` is set. Otherwise it is `~/.config/mdterm` if that folder contains a `config.toml`. Failing that, it is the platform default: `~/.config/mdterm` on Linux, `~/Library/Application Support/mdterm` on macOS and `%APPDATA%\mdterm` on Windows.
+The config directory is the first of these that contains a `config.toml`:
+
+1. `$XDG_CONFIG_HOME/mdterm`, if `XDG_CONFIG_HOME` is set to an absolute path
+2. `~/.config/mdterm`, on all platforms
+3. `~/Library/Application Support/mdterm` on macOS, `%APPDATA%\mdterm` on Windows
 
 ### Key Bindings
 

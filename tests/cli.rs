@@ -51,3 +51,27 @@ fn broken_config_file_is_reported() {
     assert!(stderr.contains("config.toml"), "{stderr}");
     assert!(stderr.contains("duplicate key"), "{stderr}");
 }
+
+#[test]
+fn empty_xdg_config_home_does_not_read_the_current_directory() {
+    let dir = std::env::temp_dir().join(format!("mdterm-cli-xdg-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("mdterm")).unwrap();
+    std::fs::write(dir.join("mdterm/config.toml"), "not toml").unwrap();
+    std::fs::write(dir.join("a.md"), "text").unwrap();
+    let outputs = ["", "."].map(|xdg| {
+        Command::new(env!("CARGO_BIN_EXE_mdterm"))
+            .arg("a.md")
+            .current_dir(&dir)
+            .env("XDG_CONFIG_HOME", xdg)
+            .output()
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    for output in outputs {
+        let output = output.unwrap();
+        assert!(output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("ignoring 'mdterm"), "{stderr}");
+        assert!(!stderr.contains("ignoring './mdterm"), "{stderr}");
+    }
+}
