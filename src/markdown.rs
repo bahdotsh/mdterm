@@ -199,7 +199,11 @@ impl<'a> Renderer<'a> {
                 });
             }
             spans.append(&mut self.current_spans);
-            self.lines.push(Line { spans, meta });
+            self.lines.push(Line {
+                spans,
+                meta,
+                ..Default::default()
+            });
         }
     }
 
@@ -227,6 +231,7 @@ impl<'a> Renderer<'a> {
                     },
                 ],
                 meta: LineMeta::None,
+                ..Default::default()
             });
         } else {
             self.lines.push(Line::empty());
@@ -335,6 +340,7 @@ impl<'a> Renderer<'a> {
                 block_id,
                 diagram: false,
             },
+            ..Default::default()
         });
 
         // Code lines
@@ -424,6 +430,7 @@ impl<'a> Renderer<'a> {
                     block_id,
                     diagram: false,
                 },
+                ..Default::default()
             });
         }
 
@@ -440,6 +447,7 @@ impl<'a> Renderer<'a> {
                 block_id,
                 diagram: false,
             },
+            ..Default::default()
         });
     }
 
@@ -488,6 +496,7 @@ impl<'a> Renderer<'a> {
                 block_id,
                 diagram: true,
             },
+            ..Default::default()
         });
 
         // Diagram content rows
@@ -541,6 +550,7 @@ impl<'a> Renderer<'a> {
                     block_id,
                     diagram: true,
                 },
+                ..Default::default()
             });
         }
 
@@ -557,6 +567,7 @@ impl<'a> Renderer<'a> {
                 block_id,
                 diagram: true,
             },
+            ..Default::default()
         });
     }
 
@@ -646,6 +657,7 @@ impl<'a> Renderer<'a> {
                     style: border_style.clone(),
                 }],
                 meta: LineMeta::None,
+                ..Default::default()
             }
         };
 
@@ -730,6 +742,7 @@ impl<'a> Renderer<'a> {
                 self.lines.push(Line {
                     spans,
                     meta: LineMeta::None,
+                    ..Default::default()
                 });
             }
 
@@ -767,6 +780,7 @@ impl<'a> Renderer<'a> {
                                 },
                             }],
                             meta: LineMeta::None,
+                            ..Default::default()
                         });
                         self.push_empty_line();
                     } else {
@@ -842,10 +856,11 @@ impl<'a> Renderer<'a> {
                                 style: Style {
                                     fg: Some(self.theme.h1),
                                     dim: true,
-                                    ..Default::default()
+                                    ..Style::frame()
                                 },
                             }],
                             meta: LineMeta::None,
+                            ..Default::default()
                         });
                     }
                 }
@@ -867,9 +882,12 @@ impl<'a> Renderer<'a> {
                 self.in_blockquote = false;
                 // Remove trailing bar-only empty line left by paragraph end
                 if let Some(last) = self.lines.last() {
-                    let is_bar_only = last.spans.len() == 1
-                        && (last.spans[0].text == BLOCKQUOTE_PREFIX_TRIMMED
-                            || last.spans[0].text == BLOCKQUOTE_PREFIX);
+                    // The bar may be followed by the zero-width content marker
+                    // that `push_empty_line` adds.
+                    let is_bar_only = last.spans.split_first().is_some_and(|(bar, rest)| {
+                        (bar.text == BLOCKQUOTE_PREFIX_TRIMMED || bar.text == BLOCKQUOTE_PREFIX)
+                            && rest.iter().all(|s| s.text.is_empty())
+                    });
                     if is_bar_only {
                         self.lines.pop();
                     }
@@ -988,6 +1006,7 @@ impl<'a> Renderer<'a> {
                             row,
                             total_rows,
                         },
+                        ..Default::default()
                     });
                 }
 
@@ -1135,6 +1154,7 @@ impl<'a> Renderer<'a> {
                         },
                     }],
                     meta: LineMeta::SlideBreak,
+                    ..Default::default()
                 });
                 self.push_empty_line();
             }

@@ -83,6 +83,11 @@ pub enum LineMeta {
 pub struct Line {
     pub spans: Vec<StyledSpan>,
     pub meta: LineMeta,
+    /// Set when this line continues the previous one because `wrap_lines` broke
+    /// it to fit, holding the content whitespace dropped at the break (often
+    /// empty). Lets a copy rejoin the pieces instead of pasting a newline the
+    /// document does not have.
+    pub soft_wrap: Option<String>,
 }
 
 impl Line {
@@ -90,6 +95,7 @@ impl Line {
         Line {
             spans: vec![],
             meta: LineMeta::None,
+            ..Default::default()
         }
     }
 
@@ -181,6 +187,7 @@ pub fn wrap_lines(lines: &[Line], width: usize) -> Vec<Line> {
             let content_line = Line {
                 spans: line.spans.iter().skip(1).cloned().collect(),
                 meta: LineMeta::None,
+                ..Default::default()
             };
             let wrapped = word_wrap(&content_line, inner_width);
             let prefix_span = StyledSpan {
@@ -253,6 +260,7 @@ fn clip_line(line: &Line, width: usize) -> Line {
     Line {
         spans,
         meta: line.meta.clone(),
+        ..Default::default()
     }
 }
 
@@ -289,6 +297,10 @@ fn word_wrap(line: &Line, width: usize) -> Vec<Line> {
     let mut lines = Vec::new();
     let mut current: Vec<StyledSpan> = Vec::new();
     let mut col: usize = 0;
+    // `soft_wrap` of the line being built: None for the first, then the content
+    // whitespace dropped at the break before it. Dropped frame padding is not
+    // content, so it is not recorded.
+    let mut gap: Option<String> = None;
 
     for seg in &segments {
         let seg_width = UnicodeWidthStr::width(seg.text.as_str());
@@ -300,19 +312,32 @@ fn word_wrap(line: &Line, width: usize) -> Vec<Line> {
             .unwrap_or(false);
 
         if !is_ws && col + seg_width > width && col > 0 {
-            if let Some(last) = current.last()
-                && last.text.chars().all(|c| c.is_whitespace())
-            {
-                current.pop();
-            }
+            // An empty span is a content marker, not whitespace: keep it.
+            let dropped = current
+                .last()
+                .is_some_and(|l| !l.text.is_empty() && l.text.chars().all(char::is_whitespace))
+                .then(|| current.pop())
+                .flatten();
             lines.push(Line {
                 spans: std::mem::take(&mut current),
                 meta: LineMeta::None,
+                soft_wrap: gap.take(),
             });
+            gap = Some(
+                dropped
+                    .filter(|d| !d.style.decoration)
+                    .map(|d| d.text)
+                    .unwrap_or_default(),
+            );
             col = 0;
         }
 
         if col == 0 && is_ws && !lines.is_empty() {
+            if !seg.style.decoration
+                && let Some(gap) = gap.as_mut()
+            {
+                gap.push_str(&seg.text);
+            }
             continue;
         }
 
@@ -340,7 +365,9 @@ fn word_wrap(line: &Line, width: usize) -> Vec<Line> {
                     lines.push(Line {
                         spans: std::mem::take(&mut current),
                         meta: LineMeta::None,
+                        soft_wrap: gap.take(),
                     });
+                    gap = Some(String::new());
                     col = 0;
                 }
             }
@@ -358,6 +385,7 @@ fn word_wrap(line: &Line, width: usize) -> Vec<Line> {
         lines.push(Line {
             spans: current,
             meta: LineMeta::None,
+            soft_wrap: gap.take(),
         });
     }
 
@@ -380,6 +408,7 @@ mod tests {
                 style: Style::default(),
             }],
             meta: LineMeta::None,
+            ..Default::default()
         }
     }
 
@@ -422,6 +451,7 @@ mod tests {
                 },
             ],
             meta: LineMeta::None,
+            ..Default::default()
         };
         assert!(
             line.display_width() > 20,
@@ -675,6 +705,7 @@ mod tests {
                 },
             ],
             meta: LineMeta::None,
+            ..Default::default()
         };
         // Width 10 should force a wrap within the second span
         let wrapped = wrap_lines(&[line], 10);
@@ -717,6 +748,7 @@ mod tests {
                 },
             ],
             meta: LineMeta::None,
+            ..Default::default()
         };
         let wrapped = wrap_lines(&[line], 30);
         assert!(wrapped.len() >= 2, "blockquote should wrap");
@@ -759,6 +791,7 @@ mod tests {
                 text: "a heading inside a blockquote that is long enough to wrap around"
                     .to_string(),
             },
+            ..Default::default()
         };
         let wrapped = wrap_lines(&[line], 30);
         assert!(wrapped.len() >= 2, "blockquote heading should wrap");
@@ -792,6 +825,7 @@ mod tests {
                 },
             ],
             meta: LineMeta::None,
+            ..Default::default()
         };
         let wrapped = wrap_lines(&[line], 80);
         assert_eq!(wrapped.len(), 1);
@@ -863,6 +897,7 @@ mod tests {
                 },
             ],
             meta: LineMeta::None,
+            ..Default::default()
         };
         assert_eq!(line.char_len(), 5);
         assert_eq!(line.display_width(), 6);

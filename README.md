@@ -104,7 +104,7 @@ mdterm README.md | less -R
 | `f` | Link picker (open URLs / follow local links) |
 | `t` | Toggle dark/light theme |
 | `l` | Toggle line numbers in code blocks |
-| Drag | Select text; copies to clipboard on release |
+| Drag | Select text; copies to clipboard on release (`Esc` clears the highlight) |
 | Click heading | Copy heading section to clipboard |
 | Click list | Copy entire list to clipboard |
 | Click code block | Copy code block to clipboard |

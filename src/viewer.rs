@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -120,10 +120,12 @@ pub fn run(opts: ViewerOptions) -> io::Result<()> {
         }
 
         let timeout = if state.drag_autoscroll != 0 {
-            // Autoscroll cadence while a selection drag rests at a viewport edge.
-            // Checked first: it is an active interaction, so it outranks the
-            // toast timer below.
-            Duration::from_millis(40)
+            // Autoscroll cadence while a selection drag is held past a viewport
+            // edge. Checked first: it is an active interaction, so it outranks
+            // the toast timer below.
+            state
+                .autoscroll_due
+                .saturating_duration_since(Instant::now())
         } else if let Some((_, t)) = &state.toast {
             // Sleep only until the toast expires
             Duration::from_secs(1).saturating_sub(t.elapsed())
@@ -163,8 +165,14 @@ pub fn run(opts: ViewerOptions) -> io::Result<()> {
             if quit {
                 break;
             }
+
+            // A pointer moving past the edge keeps `poll` from ever timing out,
+            // so a due autoscroll step has to run here as well.
+            if Instant::now() >= state.autoscroll_due && state.step_drag_autoscroll() {
+                state.dirty = true;
+            }
         } else {
-            // Extend the selection while the pointer sits at a viewport edge.
+            // Extend the selection while the pointer sits past a viewport edge.
             // Runs before the fast_scrolling reset so autoscroll keeps its
             // cadence instead of being treated as an idle tick.
             if state.step_drag_autoscroll() {
@@ -282,6 +290,9 @@ impl ViewMode {
 }
 
 // ── Mouse selection ─────────────────────────────────────────────────────────
+
+/// Time between autoscroll steps while a drag is held past a viewport edge.
+const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(40);
 
 /// An in-progress or completed mouse text selection.
 ///
@@ -476,8 +487,12 @@ struct ViewerState {
     selection: Option<Selection>,
 
     // Direction of drag-driven autoscroll: -1 up, 0 none, 1 down. Set while a
-    // selection drag rests at a viewport edge.
+    // selection drag is held above or below the content area.
     drag_autoscroll: i32,
+
+    // When the next autoscroll step is due. Only meaningful while
+    // `drag_autoscroll` is non-zero.
+    autoscroll_due: Instant,
 
     // Terminal column of the most recent drag event, so autoscroll ticks can
     // recompute the selection cursor without a new mouse event.
@@ -578,6 +593,7 @@ impl ViewerState {
             cursor_on_clickable: false,
             selection: None,
             drag_autoscroll: 0,
+            autoscroll_due: Instant::now(),
             drag_col: 0,
             list_contents: std::collections::HashMap::new(),
             nav_history: Vec::new(),
@@ -896,6 +912,7 @@ impl ViewerState {
                             row: r,
                             total_rows: actual_rows,
                         },
+                        ..Default::default()
                     });
                 }
                 // Skip the original placeholder rows
@@ -1291,18 +1308,23 @@ impl ViewerState {
     ///
     /// The end position is exclusive, which makes a press-and-release on one
     /// character an empty selection — that is what distinguishes a click from a
-    /// drag. Wrapped lines keep their visual line breaks, since selection is an
-    /// inherently visual act. Image rows contribute nothing.
+    /// drag. Lines that were only wrapped to fit are rejoined, so wrapped code
+    /// pastes as it was written. Image rows contribute nothing.
     fn selection_text(&self) -> String {
         let Some(sel) = self.selection else {
             return String::new();
         };
         let ((start_line, start_col), (end_line, end_col)) = sel.ordered();
-        let mut out: Vec<String> = Vec::new();
+        let mut out = String::new();
+        let mut copied_any = false;
+        // Whether a real line break separates this row from the last copied one.
+        // Tracked across skipped rows, which may be where the new line began.
+        let mut line_break = false;
         for idx in start_line..=end_line {
             let Some(line) = self.wrapped.get(idx) else {
                 break;
             };
+            line_break |= line.soft_wrap.is_none();
             if !Self::contributes_to_copy(line) {
                 continue;
             }
@@ -1317,9 +1339,18 @@ impl ViewerState {
             } else {
                 len
             };
-            out.push(Self::line_copy_text(line, from, to));
+            if copied_any {
+                if line_break {
+                    out.push('\n');
+                } else if let Some(gap) = &line.soft_wrap {
+                    out.push_str(gap);
+                }
+            }
+            out.push_str(&Self::line_copy_text(line, from, to));
+            copied_any = true;
+            line_break = false;
         }
-        out.join("\n")
+        out
     }
 
     /// Advances drag autoscroll by one line and extends the selection to the new
@@ -1347,6 +1378,7 @@ impl ViewerState {
             self.drag_autoscroll = 0;
             return false;
         }
+        self.autoscroll_due = Instant::now() + AUTOSCROLL_INTERVAL;
         let scrolled_up = self.drag_autoscroll < 0;
         let prev = self.offset;
         if scrolled_up {
@@ -1402,12 +1434,11 @@ impl ViewerState {
     /// selections read as one contiguous block instead of a ragged right edge.
     fn selection_fills_line(&self, line_idx: usize) -> bool {
         // A row that contributes nothing to the copy must not be filled either:
-        // that would advertise content a paste will not contain.
-        if !self
-            .wrapped
-            .get(line_idx)
-            .is_some_and(Self::contributes_to_copy)
-        {
+        // that would advertise content a paste will not contain. Nor must a row
+        // closed by frame, where the fill would start outside the box.
+        if !self.wrapped.get(line_idx).is_some_and(|l| {
+            Self::contributes_to_copy(l) && l.spans.last().is_none_or(|s| !s.style.decoration)
+        }) {
             return false;
         }
         self.selection.is_some_and(|sel| {
@@ -1724,24 +1755,25 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                     }
                 }
 
-                // Arm autoscroll while the pointer rests at a viewport edge. The
-                // event loop advances it on a timer, because a stationary pointer
-                // produces no further motion events to drive it. The edge rows
-                // are also clickable content, so there it takes a real drag;
-                // leaving the content area is unambiguous.
-                let outside = row < 1 || row > viewport;
-                state.drag_autoscroll = if state
-                    .selection
-                    .is_none_or(|s| !s.dragging || !(s.moved || outside))
-                {
+                // Arm autoscroll while the pointer is above or below the content
+                // area. The event loop advances it on a timer, because a
+                // stationary pointer produces no further motion events. The first
+                // and last content rows must not arm it: they hold text that can
+                // be selected, and scrolling would pull it out from under the
+                // pointer. The title and status bars are always there to drag to.
+                let direction = if !state.selection.is_some_and(|s| s.dragging) {
                     0
-                } else if row <= 1 {
+                } else if row < 1 {
                     -1
-                } else if row >= viewport {
+                } else if row > viewport {
                     1
                 } else {
                     0
                 };
+                if direction != 0 && state.drag_autoscroll == 0 {
+                    state.autoscroll_due = Instant::now() + AUTOSCROLL_INTERVAL;
+                }
+                state.drag_autoscroll = direction;
             }
             MouseEventKind::Up(MouseButton::Left) if state.mode == ViewMode::Normal => {
                 state.drag_autoscroll = 0;
@@ -2214,6 +2246,15 @@ fn diagram_rebuild_and_scroll(state: &mut ViewerState, viewport: usize, content_
 }
 
 fn handle_normal(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) -> bool {
+    // The highlight outlives the copy, and clicking it away would run a click
+    // action, so Esc dismisses it. Comes before the slide and JSON handlers so
+    // it works the same there.
+    if code == KeyCode::Esc && state.selection.take().is_some() {
+        state.drag_autoscroll = 0;
+        state.dirty = true;
+        return false;
+    }
+
     let viewport = state.viewport();
     let max_offset = state.max_offset();
 
@@ -3076,6 +3117,12 @@ fn copy_to_clipboard(text: &str) -> io::Result<()> {
     }
     #[cfg(all(not(target_os = "macos"), not(test)))]
     {
+        // xclip and xsel need an X server, which a Wayland session may not have.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && run_clipboard_cmd("wl-copy", &[], text).is_ok()
+        {
+            return Ok(());
+        }
         if run_clipboard_cmd("xclip", &["-selection", "clipboard"], text).is_ok() {
             return Ok(());
         }
@@ -4363,7 +4410,7 @@ pub(crate) fn help_sections() -> &'static [HelpSection] {
             title: "Quit",
             entries: &[
                 ("q", "Quit"),
-                ("Esc", "Quit / clear search"),
+                ("Esc", "Clear selection or search / quit"),
                 ("Ctrl+c", "Quit"),
             ],
         },
@@ -4622,7 +4669,8 @@ fn restyle_ranges(
 /// Overlays the mouse-selection highlight on already-styled spans.
 ///
 /// Applied *after* search highlighting so an active selection visibly wins over
-/// a search match underneath it.
+/// a search match underneath it. Frame spans are left alone because the copy
+/// leaves them out.
 fn apply_selection_highlight(
     spans: &[StyledSpan],
     range: (usize, usize),
@@ -4630,7 +4678,7 @@ fn apply_selection_highlight(
 ) -> Vec<StyledSpan> {
     let (sel_start, sel_end) = range;
     restyle_ranges(spans, &[sel_start, sel_end], |pos, style| {
-        if pos >= sel_start && pos < sel_end {
+        if !style.decoration && pos >= sel_start && pos < sel_end {
             style.bg = Some(theme.selection_bg);
             style.fg = Some(theme.selection_fg);
         }
@@ -5030,6 +5078,7 @@ mod tests {
         Line {
             spans,
             meta: LineMeta::None,
+            ..Default::default()
         }
     }
 
@@ -5304,6 +5353,7 @@ mod tests {
                     row: 0,
                     total_rows: 1,
                 },
+                ..Default::default()
             },
             text_line("after"),
         ]);
@@ -5388,8 +5438,96 @@ mod tests {
                 "copied text leaked frame char {frame:?}: {copied:?}"
             );
         }
-        // The code itself survives, minus the visual line breaks.
-        assert_eq!(copied.split('\n').collect::<String>().trim(), code);
+        // The code itself survives, without the visual line breaks.
+        assert_eq!(copied.trim(), code);
+    }
+
+    #[test]
+    fn selection_text_rejoins_wrapped_lines() {
+        // Narrow enough to break both at spaces and inside a long word.
+        let prose = "some plain words that wrap, then a_very_long_identifier_here end";
+        for (md, expected) in [
+            (format!("{prose}\n"), prose.to_string()),
+            (format!("> {prose}\n"), prose.to_string()),
+            (
+                "```\nlet a = b +  c + d + e + f;\nnext\n```\n".to_string(),
+                "let a = b +  c + d + e + f;\nnext".to_string(),
+            ),
+        ] {
+            let mut state = make_rendered_state(&md, 18);
+            assert!(state.wrapped.iter().any(|l| l.soft_wrap.is_some()));
+            assert_eq!(select_all(&mut state).trim(), expected);
+        }
+    }
+
+    #[test]
+    fn selection_text_never_contains_frame_characters() {
+        // Guards against a new box-drawing element that forgets `Style::frame()`.
+        let md = "# Title\n\n## Sub\n\npara\n\n> quote\n>\n> more\n\n- item\n- [ ] task\n\n\
+                  1. one\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\nlet x = 1;\n\nlet y = 2;\n```\n\n\
+                  ```\nplain\n```\n\n$$x^2$$\n";
+        for width in [20, 80] {
+            let mut state = make_rendered_state(md, width);
+            let copied = select_all(&mut state);
+            assert!(
+                !copied.contains(|c: char| ('\u{2500}'..='\u{257f}').contains(&c)),
+                "frame leaked at width {width}: {copied:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn selection_text_strips_json_borders() {
+        let theme = crate::theme::Theme::dark();
+        let src =
+            r#"{"n": 1, "rows": [{"a": "xxx", "b": "yyy"}, {"a": "p", "b": "q"}], "o": {"k": 2}}"#;
+        let value: serde_json::Value = serde_json::from_str(src).unwrap();
+        let expanded = ["rows", "o"].map(String::from).into();
+        let (plain, _) = crate::json::render(src, 80, &theme).unwrap();
+        let cards = crate::json::render_interactive(&value, 80, &theme, &expanded).0;
+        for lines in [plain, cards] {
+            let mut state = make_state_with_lines(wrap_lines(&lines, 80));
+            let copied = select_all(&mut state);
+            assert!(
+                !copied.contains(|c: char| ('\u{2500}'..='\u{257f}').contains(&c)),
+                "frame leaked: {copied}"
+            );
+            assert!(!copied.contains("xxxyyy"), "cells ran together: {copied}");
+        }
+    }
+
+    #[test]
+    fn selection_highlight_leaves_frame_unpainted() {
+        let theme = crate::theme::Theme::dark();
+        let mut state = make_rendered_state("```rust\nlet x = 1;\n```\n", 80);
+        let last = state.wrapped.len() - 1;
+        state.selection = Some(finished_selection((0, 0), (last, 0)));
+        let row = state
+            .wrapped
+            .iter()
+            .position(ViewerState::contributes_to_copy)
+            .unwrap();
+        let range = state.selection_range_for_line(row).unwrap();
+        for span in apply_selection_highlight(&state.wrapped[row].spans, range, &theme) {
+            assert_eq!(
+                span.style.bg == Some(theme.selection_bg),
+                !span.style.decoration && !span.text.is_empty(),
+                "{span:?}"
+            );
+        }
+        // The fill would start to the right of the closing border.
+        assert!(!state.selection_fills_line(row));
+    }
+
+    #[test]
+    fn blockquote_does_not_end_with_an_empty_bar_row() {
+        let state = make_rendered_state("> one\n>\n> two\n\nafter\n", 80);
+        let bars = state
+            .wrapped
+            .iter()
+            .filter(|l| l.spans.first().is_some_and(|s| s.text.contains('┃')))
+            .count();
+        assert_eq!(bars, 3, "two paragraphs and the blank row between them");
     }
 
     #[test]
@@ -5494,6 +5632,7 @@ mod tests {
                     row: 0,
                     total_rows: 1,
                 },
+                ..Default::default()
             },
             text_line("after"),
         ]);
@@ -5649,6 +5788,7 @@ mod tests {
                 checked: false,
                 bracket_offset: 2,
             },
+            ..Default::default()
         }]);
         state.content = "- [ ] do the thing".to_string();
         state.files = vec![String::new()];
@@ -5861,7 +6001,7 @@ mod tests {
         let mut state = make_long_state();
         let viewport = state.viewport();
         handle_event(&mut state, mouse_down(1, 2));
-        handle_event(&mut state, drag_to(viewport as u16, 2));
+        handle_event(&mut state, drag_to(viewport as u16 + 1, 2));
         assert_eq!(state.drag_autoscroll, 1);
     }
 
@@ -5870,7 +6010,7 @@ mod tests {
         let mut state = make_long_state();
         let viewport = state.viewport();
         handle_event(&mut state, mouse_down(1, 2));
-        handle_event(&mut state, drag_to(viewport as u16, 2));
+        handle_event(&mut state, drag_to(viewport as u16 + 1, 2));
         handle_event(&mut state, drag_to(5, 2));
         assert_eq!(state.drag_autoscroll, 0);
     }
@@ -5880,7 +6020,7 @@ mod tests {
         let mut state = make_long_state();
         let viewport = state.viewport() as u16;
         handle_event(&mut state, mouse_down(1, 2));
-        handle_event(&mut state, drag_to(viewport, 2));
+        handle_event(&mut state, drag_to(viewport + 1, 2));
         assert_eq!(state.drag_autoscroll, 1, "edge drag arms autoscroll");
         handle_event(&mut state, mouse_up(viewport, 2));
         assert_eq!(state.drag_autoscroll, 0);
@@ -5896,6 +6036,87 @@ mod tests {
         handle_event(&mut state, drag_to(viewport, 3));
         assert!(!state.step_drag_autoscroll());
         assert_eq!(state.offset, 0);
+    }
+
+    #[test]
+    fn selecting_within_an_edge_row_does_not_autoscroll() {
+        // A real drag this time, on the first and last visible rows of a
+        // document that could scroll either way.
+        let viewport = make_long_state().viewport() as u16;
+        for (row, expected) in [(1, "line"), (viewport, "line")] {
+            let mut state = make_long_state();
+            state.offset = 10;
+            handle_event(&mut state, mouse_down(row, 2));
+            handle_event(&mut state, drag_to(row, 6));
+            assert_eq!(state.drag_autoscroll, 0);
+            assert!(!state.step_drag_autoscroll());
+            assert_eq!(state.offset, 10);
+            handle_event(&mut state, mouse_up(row, 6));
+            assert_eq!(last_copied().as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn moving_past_the_edge_does_not_postpone_the_next_step() {
+        // The event loop steps when `autoscroll_due` passes. Motion that pushed
+        // it back would stall the scroll for as long as the pointer moved.
+        let mut state = make_long_state();
+        let below = state.viewport() as u16 + 1;
+        handle_event(&mut state, mouse_down(1, 2));
+        handle_event(&mut state, drag_to(below, 2));
+        let due = state.autoscroll_due;
+        handle_event(&mut state, drag_to(below, 5));
+        assert_eq!(state.autoscroll_due, due);
+        assert!(state.step_drag_autoscroll());
+        assert!(state.autoscroll_due > due);
+    }
+
+    #[test]
+    fn esc_dismisses_the_selection_before_quitting() {
+        for slide_mode in [false, true] {
+            let mut state = make_long_state();
+            state.slide_mode = slide_mode;
+            state.selection = Some(finished_selection((0, 0), (1, 2)));
+            assert!(!handle_normal(
+                &mut state,
+                KeyCode::Esc,
+                KeyModifiers::empty()
+            ));
+            assert!(state.selection.is_none());
+            assert!(handle_normal(
+                &mut state,
+                KeyCode::Esc,
+                KeyModifiers::empty()
+            ));
+        }
+    }
+
+    #[test]
+    fn release_after_a_relayout_does_nothing() {
+        let mut state = make_long_state();
+        last_copied();
+        handle_event(&mut state, mouse_down(1, 2));
+        handle_event(&mut state, drag_to(3, 4));
+        state.finalize_layout();
+        handle_event(&mut state, mouse_up(3, 4));
+        assert_eq!(last_copied(), None);
+        assert!(state.selection.is_none());
+    }
+
+    #[test]
+    fn drag_in_slide_mode_copies_from_the_current_slide() {
+        let mut state = make_long_state();
+        state.slide_mode = true;
+        state.slide_boundaries = vec![0, 5, 10];
+        state.current_slide = 1;
+        handle_event(&mut state, mouse_down(1, 2));
+        // Row 9 is past the slide's five lines, so this stops at its last one.
+        handle_event(&mut state, drag_to(9, 60));
+        handle_event(&mut state, mouse_up(9, 60));
+        assert_eq!(
+            last_copied().as_deref(),
+            Some("line 5\nline 6\nline 7\nline 8\nline 9")
+        );
     }
 
     #[test]
@@ -5919,7 +6140,7 @@ mod tests {
         let mut state = make_long_state();
         let viewport = state.viewport();
         handle_event(&mut state, mouse_down(1, 2));
-        handle_event(&mut state, drag_to(viewport as u16, 2));
+        handle_event(&mut state, drag_to(viewport as u16 + 1, 2));
         let before = state.selection.unwrap().cursor;
         assert!(state.step_drag_autoscroll());
         assert_eq!(state.offset, 1);
@@ -5932,7 +6153,7 @@ mod tests {
         let mut state = make_long_state();
         let viewport = state.viewport();
         handle_event(&mut state, mouse_down(1, 2));
-        handle_event(&mut state, drag_to(viewport as u16, 2));
+        handle_event(&mut state, drag_to(viewport as u16 + 1, 2));
         state.offset = state.max_offset();
         assert!(
             !state.step_drag_autoscroll(),
@@ -5965,7 +6186,7 @@ mod tests {
         let mut state = make_long_state();
         state.offset = 10;
         handle_event(&mut state, mouse_down(5, 2));
-        handle_event(&mut state, drag_to(1, 2));
+        handle_event(&mut state, drag_to(0, 2));
         assert_eq!(state.drag_autoscroll, -1);
         assert!(state.step_drag_autoscroll());
         assert_eq!(state.offset, 9);
@@ -5976,7 +6197,7 @@ mod tests {
         let mut state = make_long_state();
         state.offset = 1;
         handle_event(&mut state, mouse_down(5, 2));
-        handle_event(&mut state, drag_to(1, 2));
+        handle_event(&mut state, drag_to(0, 2));
         assert!(state.step_drag_autoscroll());
         assert_eq!(state.offset, 0);
         assert!(!state.step_drag_autoscroll());
@@ -5994,7 +6215,7 @@ mod tests {
         let mut state = make_long_state();
         let viewport = state.viewport() as u16;
         handle_event(&mut state, mouse_down(1, 2));
-        handle_event(&mut state, drag_to(viewport, 2));
+        handle_event(&mut state, drag_to(viewport + 1, 2));
         assert_eq!(state.drag_autoscroll, 1);
 
         handle_normal(&mut state, KeyCode::Char('m'), KeyModifiers::empty());
@@ -6013,7 +6234,7 @@ mod tests {
         let mut state = make_long_state();
         let viewport = state.viewport() as u16;
         handle_event(&mut state, mouse_down(1, 2));
-        handle_event(&mut state, drag_to(viewport, 2));
+        handle_event(&mut state, drag_to(viewport + 1, 2));
         state.finalize_layout();
         assert!(!state.step_drag_autoscroll());
         assert_eq!(state.drag_autoscroll, 0);
@@ -6024,7 +6245,7 @@ mod tests {
         let mut state = make_long_state();
         let viewport = state.viewport() as u16;
         handle_event(&mut state, mouse_down(1, 2));
-        handle_event(&mut state, drag_to(viewport, 2));
+        handle_event(&mut state, drag_to(viewport + 1, 2));
         state.slide_mode = true;
         assert!(!state.step_drag_autoscroll());
         assert_eq!(state.drag_autoscroll, 0);
@@ -6040,7 +6261,7 @@ mod tests {
         let mut state = make_long_state();
         let viewport = state.viewport() as u16;
         handle_event(&mut state, mouse_down(1, 2));
-        handle_event(&mut state, drag_to(viewport, 2));
+        handle_event(&mut state, drag_to(viewport + 1, 2));
         assert_eq!(state.drag_autoscroll, 1, "edge drag arms autoscroll");
 
         handle_normal(&mut state, KeyCode::Char('/'), KeyModifiers::empty());
@@ -6064,7 +6285,7 @@ mod tests {
             let mut state = make_long_state();
             let viewport = state.viewport() as u16;
             handle_event(&mut state, mouse_down(1, 2));
-            handle_event(&mut state, drag_to(viewport, 2));
+            handle_event(&mut state, drag_to(viewport + 1, 2));
             key(&mut state, code);
             assert_ne!(state.mode, ViewMode::Normal);
             assert!(state.selection.is_none(), "{code:?}");
@@ -6093,7 +6314,7 @@ mod tests {
         let mut state = make_long_state();
         let viewport = state.viewport() as u16;
         handle_event(&mut state, mouse_down(1, 2));
-        handle_event(&mut state, drag_to(viewport, 2));
+        handle_event(&mut state, drag_to(viewport + 1, 2));
         state.mode = ViewMode::Toc;
         assert!(!state.step_drag_autoscroll());
         assert_eq!(state.drag_autoscroll, 0);
