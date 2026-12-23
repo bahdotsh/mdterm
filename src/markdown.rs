@@ -116,7 +116,7 @@ impl<'a> Renderer<'a> {
         source: &'a str,
         width: usize,
         theme: &'a Theme,
-        line_numbers: bool,
+        options: &RenderOptions,
         syntax_set: &'a SyntaxSet,
         theme_set: &'a ThemeSet,
     ) -> Self {
@@ -125,8 +125,8 @@ impl<'a> Renderer<'a> {
             lines: Vec::new(),
             current_spans: Vec::new(),
             width,
-            line_numbers,
-            overflow: Overflow::Fit,
+            line_numbers: options.line_numbers,
+            overflow: options.overflow,
             bold: false,
             italic: false,
             strikethrough: false,
@@ -2100,14 +2100,34 @@ impl SyntectRes {
     }
 }
 
+/// How a document is rendered, apart from its width and theme.
+///
+/// Build it from `default()` with struct update syntax, so a new option doesn't
+/// change the callers that don't set it.
+#[derive(Clone, Debug)]
+pub struct RenderOptions {
+    /// Number the lines of code blocks.
+    pub line_numbers: bool,
+    pub overflow: Overflow,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            line_numbers: false,
+            overflow: Overflow::Fit,
+        }
+    }
+}
+
 pub fn render(
     input: &str,
     width: usize,
     theme: &Theme,
-    line_numbers: bool,
+    options: &RenderOptions,
 ) -> (Vec<Line>, DocumentInfo) {
     let res = SyntectRes::load();
-    render_with(input, width, theme, line_numbers, Overflow::Fit, &res)
+    render_with(input, width, theme, options, &res)
 }
 
 /// Processes the frontmatter `input` opens with, if any, and returns the offset
@@ -2147,8 +2167,7 @@ pub fn render_with(
     input: &str,
     width: usize,
     theme: &Theme,
-    line_numbers: bool,
-    overflow: Overflow,
+    render_options: &RenderOptions,
     syntect_res: &SyntectRes,
 ) -> (Vec<Line>, DocumentInfo) {
     // Colored command output: the parser gets the text, the renderer the colors
@@ -2159,12 +2178,11 @@ pub fn render_with(
         input,
         width,
         theme,
-        line_numbers,
+        render_options,
         &syntect_res.syntax_set,
         &syntect_res.theme_set,
     );
 
-    renderer.overflow = overflow;
     renderer.ansi_changes = &stripped.changes;
     renderer.ansi_pending = &stripped.changes;
 
@@ -2218,7 +2236,7 @@ mod tests {
 
     fn render_test(input: &str) -> (Vec<Line>, DocumentInfo) {
         let theme = Theme::dark();
-        render(input, 80, &theme, false)
+        render(input, 80, &theme, &RenderOptions::default())
     }
 
     fn line_text(line: &Line) -> String {
@@ -2354,7 +2372,7 @@ mod tests {
     /// in square brackets.
     fn highlighted(input: &str) -> String {
         let theme = Theme::dark();
-        let (lines, _) = render(input, 80, &theme, false);
+        let (lines, _) = render(input, 80, &theme, &RenderOptions::default());
         let mut out = String::new();
         let mut on = false;
         for line in &lines {
@@ -2713,7 +2731,7 @@ mod tests {
     }
 
     fn assert_table_fits(input: &str, width: usize) {
-        let (lines, _) = render(input, width, &Theme::dark(), false);
+        let (lines, _) = render(input, width, &Theme::dark(), &RenderOptions::default());
         assert!(line_text(&lines[0]).ends_with('╮'));
         for line in lines.iter().filter(|line| !line.spans.is_empty()) {
             assert_eq!(line.display_width(), width, "{}", line_text(line));
@@ -2777,7 +2795,11 @@ mod tests {
         let cells = ["some words that fit"; 8].join(" | ");
         let input = format!("| {cells} |\n|{}\n| {cells} |", "---|".repeat(8));
         let res = SyntectRes::load();
-        let (lines, _) = render_with(&input, 60, &Theme::dark(), false, Overflow::Scroll, &res);
+        let scrolling = RenderOptions {
+            overflow: Overflow::Scroll,
+            ..Default::default()
+        };
+        let (lines, _) = render_with(&input, 60, &Theme::dark(), &scrolling, &res);
         let rows: Vec<&Line> = lines.iter().filter(|l| l.is_grid()).collect();
         assert_eq!(rows.len(), 5);
         assert!(rows.iter().all(|l| l.display_width() == 3 + 22 * 8));
@@ -2884,7 +2906,13 @@ mod tests {
 
     fn wrapped_text(input: &str, width: usize) -> Vec<String> {
         let res = SyntectRes::load();
-        let (lines, _) = render_with(input, width, &Theme::dark(), false, Overflow::Fit, &res);
+        let (lines, _) = render_with(
+            input,
+            width,
+            &Theme::dark(),
+            &RenderOptions::default(),
+            &res,
+        );
         let wrapped = crate::style::wrap_lines(&lines, width);
         for line in &wrapped {
             assert!(line.display_width() <= width, "{:?}", line_text(line));
@@ -3075,8 +3103,16 @@ mod tests {
     fn line_numbers_enabled_adds_numbers_in_code_blocks() {
         let theme = Theme::dark();
         let input = "```\nfirst\nsecond\nthird\n```";
-        let (lines_with, _) = render(input, 80, &theme, true);
-        let (lines_without, _) = render(input, 80, &theme, false);
+        let (lines_with, _) = render(
+            input,
+            80,
+            &theme,
+            &RenderOptions {
+                line_numbers: true,
+                ..Default::default()
+            },
+        );
+        let (lines_without, _) = render(input, 80, &theme, &RenderOptions::default());
         // With line numbers, code block lines should contain "1", "2", "3"
         let code_text: String = lines_with
             .iter()

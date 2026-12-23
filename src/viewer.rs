@@ -20,7 +20,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::file_picker::{FilePickerState, listed_path, openable_path, sanitize_for_terminal};
 use crate::keymap::{Action, Context, KeyMap};
-use crate::markdown::SyntectRes;
+use crate::markdown::{RenderOptions, SyntectRes};
 use crate::screen::{Area, Screen};
 use crate::style::{
     DocumentInfo, Line, LineMeta, Overflow, Style, StyledSpan, slice_columns, wrap_lines_with,
@@ -738,6 +738,14 @@ impl ViewerState {
         (self.cols as usize).saturating_sub(4)
     }
 
+    /// Wide tables and diagrams stay wide, as the viewer scrolls them sideways.
+    fn render_options(&self) -> RenderOptions {
+        RenderOptions {
+            line_numbers: self.line_numbers,
+            overflow: Overflow::Scroll,
+        }
+    }
+
     fn viewport(&self) -> usize {
         (self.rows as usize).saturating_sub(2)
     }
@@ -1021,8 +1029,7 @@ impl ViewerState {
                     &self.content,
                     cw,
                     &self.theme,
-                    self.line_numbers,
-                    Overflow::Scroll,
+                    &self.render_options(),
                     &self.syntect_res,
                 )
             }
@@ -1032,8 +1039,7 @@ impl ViewerState {
                 &self.content,
                 cw,
                 &self.theme,
-                self.line_numbers,
-                Overflow::Scroll,
+                &self.render_options(),
                 &self.syntect_res,
             )
         };
@@ -5808,6 +5814,13 @@ mod tests {
         assert_eq!(select_text(&mut state, (0, 0), (2, 5)), "before\nafter");
     }
 
+    fn scrolling(line_numbers: bool) -> RenderOptions {
+        RenderOptions {
+            line_numbers,
+            overflow: Overflow::Scroll,
+        }
+    }
+
     /// Renders real markdown through the real pipeline at `width`.
     ///
     /// Decoration stripping depends on markdown.rs marking its frame spans, so
@@ -5816,8 +5829,7 @@ mod tests {
     fn make_rendered_state(md: &str, width: usize) -> ViewerState {
         let theme = crate::theme::Theme::dark();
         let res = SyntectRes::load();
-        let (lines, _) =
-            crate::markdown::render_with(md, width, &theme, false, Overflow::Scroll, &res);
+        let (lines, _) = crate::markdown::render_with(md, width, &theme, &scrolling(false), &res);
         make_state_with_lines(wrap_lines_with(&lines, width, Overflow::Scroll))
     }
 
@@ -5857,8 +5869,7 @@ mod tests {
             "```rust\nlet x = 1;\n```\n",
             80,
             &theme,
-            true,
-            Overflow::Scroll,
+            &scrolling(true),
             &res,
         );
         let mut state = make_state_with_lines(wrap_lines_with(&lines, 80, Overflow::Scroll));

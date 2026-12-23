@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use crossterm::style::Color;
 
-use crate::markdown;
+use crate::markdown::{self, RenderOptions};
 use crate::style::{LineMeta, wrap_lines};
 use crate::theme::Theme;
 
@@ -14,10 +14,10 @@ fn write_html(out: &mut impl Write, content: &str, width: usize, theme: &Theme, 
     let (lines, _) = if filename.ends_with(".json") {
         match crate::json::render(content, width, theme) {
             Ok(result) => result,
-            Err(_) => markdown::render(content, width, theme, false),
+            Err(_) => markdown::render(content, width, theme, &RenderOptions::default()),
         }
     } else {
-        markdown::render(content, width, theme, false)
+        markdown::render(content, width, theme, &RenderOptions::default())
     };
     let wrapped = wrap_lines(&lines, width);
 
