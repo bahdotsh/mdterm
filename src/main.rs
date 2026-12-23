@@ -8,6 +8,7 @@ mod highlight;
 mod image;
 mod json;
 mod keymap;
+mod label;
 mod markdown;
 mod picker_overlay;
 mod screen;
@@ -70,6 +71,10 @@ struct Cli {
     /// Disable colors
     #[arg(long)]
     no_color: bool,
+
+    /// Don't highlight labels such as TODO:
+    #[arg(long)]
+    no_labels: bool,
 }
 
 fn main() {
@@ -85,6 +90,15 @@ fn main() {
     let initial_theme = load_theme(&config, is_light);
 
     let line_numbers = cli.line_numbers || config.line_numbers;
+    let labels = if cli.no_labels {
+        label::LabelSet::none()
+    } else {
+        let (labels, warnings) = label::LabelSet::from_config(config.labels.as_ref());
+        for warning in warnings {
+            eprintln!("Warning: labels: {warning}");
+        }
+        labels
+    };
     let width = if cli.width > 0 {
         cli.width
     } else if config.width > 0 {
@@ -145,7 +159,11 @@ fn main() {
         match fmt.as_str() {
             "html" => {
                 let w = if width > 0 { width } else { 80 };
-                export::to_html(&content, w, &initial_theme, &filename);
+                let options = markdown::RenderOptions {
+                    labels,
+                    ..Default::default()
+                };
+                export::to_html(&content, w, &initial_theme, &options, &filename);
             }
             _ => {
                 eprintln!("Unknown export format '{}'. Supported: html", fmt);
@@ -169,6 +187,7 @@ fn main() {
             alternate_theme: load_theme(&config, !is_light),
             slide_mode: cli.slides,
             line_numbers,
+            labels,
             width_override: if width > 0 { Some(width) } else { None },
             center: cli.centered(&config),
             keys,
@@ -197,6 +216,7 @@ fn main() {
         } else {
             let options = markdown::RenderOptions {
                 line_numbers,
+                labels,
                 ..Default::default()
             };
             markdown::render(&content, w, &initial_theme, &options)

@@ -6,18 +6,31 @@ use crate::markdown::{self, RenderOptions};
 use crate::style::{LineMeta, wrap_lines};
 use crate::theme::Theme;
 
-pub fn to_html(content: &str, width: usize, theme: &Theme, filename: &str) {
-    write_html(&mut io::stdout(), content, width, theme, filename);
+pub fn to_html(
+    content: &str,
+    width: usize,
+    theme: &Theme,
+    options: &RenderOptions,
+    filename: &str,
+) {
+    write_html(&mut io::stdout(), content, width, theme, options, filename);
 }
 
-fn write_html(out: &mut impl Write, content: &str, width: usize, theme: &Theme, filename: &str) {
+fn write_html(
+    out: &mut impl Write,
+    content: &str,
+    width: usize,
+    theme: &Theme,
+    options: &RenderOptions,
+    filename: &str,
+) {
     let (lines, _) = if filename.ends_with(".json") {
         match crate::json::render(content, width, theme) {
             Ok(result) => result,
-            Err(_) => markdown::render(content, width, theme, &RenderOptions::default()),
+            Err(_) => markdown::render(content, width, theme, options),
         }
     } else {
-        markdown::render(content, width, theme, &RenderOptions::default())
+        markdown::render(content, width, theme, options)
     };
     let wrapped = wrap_lines(&lines, width);
 
@@ -208,16 +221,41 @@ fn is_safe_img_src(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::label::LabelSet;
 
     #[test]
     fn highlight_is_exported_as_background() {
         let theme = Theme::light();
         let mut out = Vec::new();
-        write_html(&mut out, "a ==b== c", 80, &theme, "a.md");
+        write_html(
+            &mut out,
+            "a ==b== c",
+            80,
+            &theme,
+            &RenderOptions::default(),
+            "a.md",
+        );
         let html = String::from_utf8(out).unwrap();
         let background = format!("background:{}", color_css(theme.highlight_bg));
         assert_eq!(html.matches(&background).count(), 1, "{html}");
         assert!(!html.contains("=="), "{html}");
+    }
+
+    #[test]
+    fn labels_are_exported_with_their_background() {
+        let theme = Theme::light();
+        let background = format!("background:{}", color_css(theme.label_todo_bg));
+        for (labels, count) in [(LabelSet::default(), 1), (LabelSet::none(), 0)] {
+            let options = RenderOptions {
+                labels,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            write_html(&mut out, "TODO: a", 80, &theme, &options, "a.md");
+            let html = String::from_utf8(out).unwrap();
+            assert_eq!(html.matches(&background).count(), count, "{html}");
+            assert!(html.contains("TODO:"), "{html}");
+        }
     }
 
     // ── is_safe_url ─────────────────────────────────────────────────────

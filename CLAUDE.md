@@ -20,11 +20,12 @@ cargo test               # run tests
 
 ## Architecture
 
-Seventeen source files in `src/`:
+Eighteen source files in `src/`:
 
 - **main.rs** — Entry point. Uses `clap` for CLI arg parsing, handles stdin/file input, dispatches to viewer (TTY), piped output, or HTML export.
 - **markdown.rs** — Stateful markdown renderer. Processes `pulldown-cmark` events into `(Vec<Line>, DocumentInfo)`. Handles syntax highlighting, math rendering (LaTeX→Unicode), image placeholders, line numbers, mermaid diagram rendering, and metadata tracking (headings, code blocks, slide breaks).
 - **highlight.rs** — Finds `==highlight==` delimiter pairs in the parsed events, as pulldown-cmark doesn't support them. The renderer turns them into a background color.
+- **label.rs** — Labels such as `TODO:`. `LabelSet` is the list of words, read from `[labels]` in the config file; each has a kind, which the theme colors, or a color of its own. `find()` returns the labels in the prose of the parsed events; the renderer gives their spans a background and sets `Style::label`, which survives wrapping.
 - **definition.rs** — Guards the definition lists of pulldown-cmark, which takes any line starting with `:` as a definition. `mask()` swaps the colons without whitespace after them (`:::note`, `:emoji:`) for a one-byte placeholder before parsing; `unmask()` puts them back into the events, so event text must be read only after it.
 - **ansi.rs** — ANSI escape sequences in the source. `strip()` takes them out before parsing and records where SGR sequences change colors and attributes; the renderer applies those by source offset. Offsets that go back to the file (task checkboxes) are mapped with `original_offset()`.
 - **style.rs** — Data types (`Style`, `StyledSpan`, `Line`, `LineMeta`, `DocumentInfo`) and word-wrapping logic. `LineMeta` tracks heading/code-block/slide metadata through wrapping. Tables and diagrams (`Line::is_grid()`) are never wrapped with `Overflow::Scroll`, which the viewer uses to scroll them sideways; piped and HTML output use `Overflow::Fit`.
@@ -34,7 +35,7 @@ Seventeen source files in `src/`:
 - **picker_overlay.rs** — Draws the file picker overlay.
 - **screen.rs** — Frame output. `render_frame()` draws a complete frame into memory; `Screen::present()` replays it onto a cell grid and writes only the cells that changed since the last frame, so terminals without synchronized output don't flicker. Frames with image escapes (Kitty, iTerm2, Sixel, Terminology) are sent as is, so render code may only emit escapes that `Grid::parse()` knows. Render code counts columns from the left edge of the frame; `present()` shifts the output for `--center`, so position everything with `MoveTo`. A tab takes one column, like other control characters; `expand_tabs()` in viewer.rs aligns those in the document.
 - **theme.rs** — Two complete themes (dark/light) with 50+ color fields including overlay, math, image, and line number colors. `with_overrides()` applies a user theme file on top; new color fields must also be listed in `color_fields!`.
-- **config.rs** — Loads `~/.config/mdterm/config.toml` for persistent settings (theme, line_numbers, width, center, theme_dark, theme_light, keybindings) and reads custom theme files from the `themes/` folder next to it.
+- **config.rs** — Loads `~/.config/mdterm/config.toml` for persistent settings (theme, line_numbers, width, center, theme_dark, theme_light, keybindings, labels) and reads custom theme files from the `themes/` folder next to it.
 - **export.rs** — HTML export with inline CSS matching the current theme.
 - **image.rs** — Terminal image rendering with three protocols: Kitty (ID-based upload/placement), iTerm2 (inline image sequences), and Unicode half-block fallback. Fetches images on background threads via `std::sync::mpsc` (non-blocking — `start_fetch()` spawns a thread per URL, `poll_completed()` drains results each event-loop tick). Also handles downscaling, caching, and terminal cell metric detection.
 - **json.rs** — JSON file viewer. Parses JSON and renders it with semantic coloring (keys, strings, numbers, booleans, nulls) and indented structure.

@@ -27,6 +27,11 @@ inline_code_fg = "e69875"
 inline_code_bg = "3d484d"
 inline_code_tick = "475258"
 highlight_bg = "455149"
+label_fg = "2d353b"
+label_todo_bg = "dbbc7f"
+label_fixme_bg = "e67e80"
+label_note_bg = "7fbbb3"
+label_muted_bg = "9da9a0"
 
 # Blockquote & Links
 blockquote_bar = "d699b6"

@@ -12,6 +12,7 @@ use crate::ansi::{self, Sgr};
 use crate::definition;
 use crate::diagram;
 use crate::highlight::{self, Marker};
+use crate::label::{self, LabelSet, Mark};
 use crate::style::{
     BLOCKQUOTE_PREFIX, BLOCKQUOTE_PREFIX_TRIMMED, CodeBlockContent, DocumentInfo, Line, LineMeta,
     Overflow, Style, StyledSpan,
@@ -34,6 +35,11 @@ struct Renderer<'a> {
     highlight_depth: usize,
     /// Highlight delimiters not reached yet, in source order
     highlight_markers: std::iter::Peekable<std::vec::IntoIter<Marker>>,
+    labels: &'a LabelSet,
+    /// Labels not reached yet, in source order
+    label_marks: std::iter::Peekable<std::vec::IntoIter<Mark>>,
+    /// The label the text being added is part of
+    label: Option<u8>,
     /// Where the source had ANSI escape sequences, and the ones not reached yet
     ansi_changes: &'a [ansi::Change],
     ansi_pending: &'a [ansi::Change],
@@ -116,7 +122,7 @@ impl<'a> Renderer<'a> {
         source: &'a str,
         width: usize,
         theme: &'a Theme,
-        options: &RenderOptions,
+        options: &'a RenderOptions,
         syntax_set: &'a SyntaxSet,
         theme_set: &'a ThemeSet,
     ) -> Self {
@@ -132,6 +138,9 @@ impl<'a> Renderer<'a> {
             strikethrough: false,
             highlight_depth: 0,
             highlight_markers: Vec::new().into_iter().peekable(),
+            labels: &options.labels,
+            label_marks: Vec::new().into_iter().peekable(),
+            label: None,
             ansi_changes: &[],
             ansi_pending: &[],
             ansi: Sgr::default(),
@@ -908,7 +917,10 @@ impl<'a> Renderer<'a> {
                             let mut style = span.style.clone();
                             if is_header {
                                 style.bold = true;
-                                style.fg = Some(header_fg);
+                                // A label has a background to stay readable on
+                                if style.label.is_none() {
+                                    style.fg = Some(header_fg);
+                                }
                             }
                             spans.push(StyledSpan {
                                 text: span.text.clone(),
@@ -947,7 +959,8 @@ impl<'a> Renderer<'a> {
         self.lines.push(make_rule("╰", "┴", "╯", &col_widths));
     }
 
-    /// Renders a text event, turning the highlight delimiters in it into style.
+    /// Renders a text event, turning the highlight delimiters and labels in it
+    /// into style.
     fn process_text(&mut self, text: &str, source_range: std::ops::Range<usize>) {
         if self.in_code_block {
             self.push_code_text(text, source_range);
@@ -963,10 +976,16 @@ impl<'a> Renderer<'a> {
                 .peek()
                 .map(|m| m.offset)
                 .filter(|&offset| offset < source_range.end);
+            let label = self
+                .label_marks
+                .peek()
+                .map(|mark| mark.range.start)
+                .filter(|&start| start < source_range.end);
             let change = self.next_ansi_change(source_range.end).filter(|_| verbatim);
-            // Escape sequences in front of a delimiter come before it
+            // Escape sequences in front of a delimiter or label come before it
             if let Some(offset) = change
                 && marker.is_none_or(|marker| offset <= marker)
+                && label.is_none_or(|label| offset <= label)
             {
                 let split = offset
                     .checked_sub(pos)
@@ -977,6 +996,29 @@ impl<'a> Renderer<'a> {
                     pos = offset;
                 }
                 self.advance_ansi(offset);
+                continue;
+            }
+            if let Some(start) = label
+                && marker.is_none_or(|marker| start < marker)
+                && let Some(mark) = self.label_marks.next()
+            {
+                // Text that contains a label is identical to its source
+                let split = start
+                    .checked_sub(pos)
+                    .and_then(|at| rest.split_at_checked(at))
+                    .and_then(|(before, after)| {
+                        Some((before, after.split_at_checked(mark.range.len())?))
+                    });
+                let Some((before, (word, after))) = split else {
+                    debug_assert!(false, "{mark:?} is not in the text at {source_range:?}");
+                    continue;
+                };
+                self.push_text(before);
+                self.label = Some(mark.label);
+                self.push_text(word);
+                self.label = None;
+                rest = after;
+                pos = mark.range.end;
                 continue;
             }
             let Some(marker) = self
@@ -1018,32 +1060,36 @@ impl<'a> Renderer<'a> {
         } else if self.in_image {
             self.image_alt.push_str(text);
         } else if self.in_table {
-            let mut style = self.current_style();
-            if self.in_link {
-                style.fg = Some(self.theme.link);
-                style.underline = true;
-                style.link_url = Some(self.link_url.clone());
-            }
             self.table_cell_spans.push(StyledSpan {
                 text: text.to_string(),
-                style,
+                style: self.text_style(),
             });
-        } else if self.in_link {
-            let mut style = self.current_style();
-            style.fg = Some(self.theme.link);
-            style.underline = true;
-            style.link_url = Some(self.link_url.clone());
-            self.push_span(text, style);
-            if self.heading_level.is_some() {
-                self.heading_text.push_str(text);
-            }
         } else {
             if self.heading_level.is_some() {
                 self.heading_text.push_str(text);
             }
-            let style = self.current_style();
+            let style = self.text_style();
             self.push_span(text, style);
         }
+    }
+
+    /// The style of text, which a link and a label add to.
+    fn text_style(&self) -> Style {
+        let mut style = self.current_style();
+        if self.in_link {
+            style.fg = Some(self.theme.link);
+            style.underline = true;
+            style.link_url = Some(self.link_url.clone());
+        }
+        if let Some(label) = self.label {
+            let (fg, bg) = self.labels.colors(label, self.theme);
+            style.fg = Some(fg);
+            style.bg = Some(bg);
+            style.bold = true;
+            style.dim = false;
+            style.label = Some(label);
+        }
+        style
     }
 
     fn process(&mut self, event: Event, source_range: std::ops::Range<usize>) {
@@ -2109,6 +2155,8 @@ pub struct RenderOptions {
     /// Number the lines of code blocks.
     pub line_numbers: bool,
     pub overflow: Overflow,
+    /// The words to show as labels, such as `TODO:`.
+    pub labels: LabelSet,
 }
 
 impl Default for RenderOptions {
@@ -2116,6 +2164,7 @@ impl Default for RenderOptions {
         Self {
             line_numbers: false,
             overflow: Overflow::Fit,
+            labels: LabelSet::default(),
         }
     }
 }
@@ -2212,6 +2261,9 @@ pub fn render_with(
         .collect();
 
     renderer.highlight_markers = highlight::find_markers(input, &events)
+        .into_iter()
+        .peekable();
+    renderer.label_marks = label::find(input, &events, &render_options.labels)
         .into_iter()
         .peekable();
 
@@ -2364,6 +2416,133 @@ mod tests {
             })
             .collect();
         assert_eq!(brackets, ["[ ]", "[x]"]);
+    }
+
+    // ── Labels ──────────────────────────────────────────────────────────────
+
+    /// Renders `input` and returns its visible text, with labels in braces.
+    fn labelled_with(input: &str, labels: LabelSet) -> String {
+        let theme = Theme::dark();
+        let options = RenderOptions {
+            labels,
+            ..Default::default()
+        };
+        let (lines, _) = render(input, 80, &theme, &options);
+        let mut out = String::new();
+        for span in lines.iter().flat_map(|line| &line.spans) {
+            match span.style.label {
+                Some(label) => {
+                    let (fg, bg) = options.labels.colors(label, &theme);
+                    assert_eq!((span.style.fg, span.style.bg), (Some(fg), Some(bg)));
+                    out.push_str(&format!("{{{}}}", span.text));
+                }
+                None => out.push_str(&span.text),
+            }
+        }
+        out.trim().to_string()
+    }
+
+    fn labelled(input: &str) -> String {
+        labelled_with(input, LabelSet::default())
+    }
+
+    #[test]
+    fn labels_get_their_own_style() {
+        assert_eq!(labelled("TODO: write this"), "{TODO:} write this");
+        assert_eq!(labelled("a FIXME: b"), "a {FIXME:} b");
+        assert_eq!(labelled("**LATER:** b"), "{LATER:} b");
+        assert_eq!(labelled("> WONTFIX: b"), "┃ {WONTFIX:} b");
+        assert_eq!(labelled("- TODO: a\n- b"), "• {TODO:} a  • b");
+        assert_eq!(labelled("todo: a TODO b"), "todo: a TODO b");
+    }
+
+    #[test]
+    fn label_kinds_have_different_colors() {
+        let theme = Theme::dark();
+        let (lines, _) = render(
+            "TODO: a FIXME: b LATER: c WONTFIX: d",
+            80,
+            &theme,
+            &RenderOptions::default(),
+        );
+        let colors: Vec<Color> = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| span.style.label.is_some())
+            .filter_map(|span| span.style.bg)
+            .collect();
+        assert_eq!(
+            colors,
+            [
+                theme.label_todo_bg,
+                theme.label_fixme_bg,
+                theme.label_note_bg,
+                theme.label_muted_bg
+            ]
+        );
+    }
+
+    #[test]
+    fn labels_work_next_to_other_styling() {
+        // The label keeps its color inside a highlight, and both end properly
+        assert_eq!(labelled("==a TODO: b== c"), "a {TODO:} b c");
+        assert_eq!(highlighted("==a TODO: b== c"), "[a ]TODO:[ b] c");
+        assert_eq!(labelled("TODO: ==a=="), "{TODO:} a");
+        // Escape sequences inside and around a label
+        assert_eq!(labelled("TO\x1b[31mDO: a\x1b[0m"), "{TODO:} a");
+        assert_eq!(labelled("\x1b[31mTODO:\x1b[0m a"), "{TODO:} a");
+        assert_eq!(labelled("a &amp; TODO: b"), "a & {TODO:} b");
+    }
+
+    #[test]
+    fn labels_work_in_tables_headings_and_links() {
+        let table = labelled("| TODO: a | b |\n|---|---|\n| c | FIXME: d |");
+        assert!(table.contains("{TODO:} a"), "{table}");
+        assert!(table.contains("{FIXME:} d"), "{table}");
+
+        let (lines, _) = render(
+            "# TODO: title\n\n[FIXME: link](https://example.com)",
+            80,
+            &Theme::dark(),
+            &RenderOptions::default(),
+        );
+        assert!(lines.iter().any(
+            |line| matches!(&line.meta, LineMeta::Heading { text, .. } if text == "TODO: title")
+        ));
+        let label = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.text == "FIXME:")
+            .unwrap();
+        assert!(label.style.label.is_some());
+        assert_eq!(label.style.link_url.as_deref(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn code_has_no_labels() {
+        for input in ["`TODO: a`", "```\nTODO: a\n```", "```rust\n// TODO: a\n```"] {
+            assert!(!labelled(input).contains('{'), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn labels_survive_wrapping() {
+        let input = format!("{} TODO: b", "word ".repeat(20));
+        let (lines, _) = render(&input, 40, &Theme::dark(), &RenderOptions::default());
+        let wrapped = crate::style::wrap_lines(&lines, 40);
+        assert!(wrapped.len() > 1);
+        let labels: Vec<&str> = wrapped
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| span.style.label.is_some())
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(labels.concat(), "TODO:");
+    }
+
+    #[test]
+    fn no_labels_renders_plain_text() {
+        assert_eq!(labelled_with("TODO: a", LabelSet::none()), "TODO: a");
     }
 
     // ── Highlight ───────────────────────────────────────────────────────────

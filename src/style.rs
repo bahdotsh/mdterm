@@ -20,6 +20,9 @@ pub struct Style {
     /// non-visual `link_url`) because `word_wrap` clones the style onto every
     /// segment it produces, so the flag survives wrapping for free.
     pub decoration: bool,
+    /// The label, such as `TODO:`, this text is part of, as its index in the
+    /// `LabelSet` the document was rendered with.
+    pub label: Option<u8>,
 }
 
 impl Style {
