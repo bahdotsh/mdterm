@@ -59,30 +59,29 @@ impl Config {
 }
 
 fn config_dir() -> Option<PathBuf> {
-    resolve_config_dir(
+    find_config_dir(
         std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
         dirs::home_dir(),
         dirs::config_dir(),
     )
 }
 
-/// `$XDG_CONFIG_HOME` wins, then `~/.config` if it holds an mdterm config file,
-/// then the platform directory (`~/Library/Application Support` on macOS).
-fn resolve_config_dir(
+/// The first directory holding an mdterm config file, out of `$XDG_CONFIG_HOME`,
+/// `~/.config` and the platform directory (`~/Library/Application Support` on
+/// macOS). An empty or relative `$XDG_CONFIG_HOME` is ignored, as its spec asks;
+/// it would otherwise pick up files from the current directory.
+fn find_config_dir(
     xdg: Option<PathBuf>,
     home: Option<PathBuf>,
     platform: Option<PathBuf>,
 ) -> Option<PathBuf> {
-    if let Some(xdg) = xdg {
-        return Some(xdg.join("mdterm"));
-    }
-    if let Some(home) = home {
-        let dir = home.join(".config").join("mdterm");
-        if dir.join("config.toml").exists() {
-            return Some(dir);
-        }
-    }
-    Some(platform?.join("mdterm"))
+    let xdg = xdg.filter(|dir| dir.is_absolute());
+    let dot_config = home.map(|home| home.join(".config"));
+    [xdg, dot_config, platform]
+        .into_iter()
+        .flatten()
+        .map(|base| base.join("mdterm"))
+        .find(|dir| dir.join("config.toml").exists())
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -112,24 +111,33 @@ mod tests {
     }
 
     #[test]
-    fn dot_config_is_used_only_when_it_has_a_config_file() {
-        let home = std::env::temp_dir().join(format!("mdterm-config-{}", std::process::id()));
-        let dot_config = home.join(".config").join("mdterm");
-        let platform = home.join("platform");
-        let resolve = |xdg: Option<PathBuf>| {
-            resolve_config_dir(xdg, Some(home.clone()), Some(platform.clone()))
+    fn first_directory_with_a_config_file_is_used() {
+        let root = std::env::temp_dir().join(format!("mdterm-config-{}", std::process::id()));
+        let xdg = root.join("xdg");
+        let platform = root.join("platform");
+        let find = || {
+            find_config_dir(
+                Some(xdg.clone()),
+                Some(root.clone()),
+                Some(platform.clone()),
+            )
         };
 
-        fs::create_dir_all(&dot_config).unwrap();
-        let without_file = resolve(None);
-        fs::write(dot_config.join("config.toml"), "").unwrap();
-        let with_file = resolve(None);
-        let with_xdg = resolve(Some(home.join("xdg")));
-        fs::remove_dir_all(&home).unwrap();
+        // From the lowest to the highest priority
+        let mut found = vec![find()];
+        let mut expected = vec![None];
+        for base in [&platform, &root.join(".config"), &xdg] {
+            let dir = base.join("mdterm");
+            fs::create_dir_all(&dir).unwrap();
+            found.push(find());
+            expected.push(expected.last().unwrap().clone());
+            fs::write(dir.join("config.toml"), "").unwrap();
+            found.push(find());
+            expected.push(Some(dir));
+        }
+        fs::remove_dir_all(&root).unwrap();
 
-        assert_eq!(without_file, Some(platform.join("mdterm")));
-        assert_eq!(with_file, Some(dot_config));
-        assert_eq!(with_xdg, Some(home.join("xdg").join("mdterm")));
+        assert_eq!(found, expected);
     }
 
     #[test]
