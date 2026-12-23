@@ -194,12 +194,16 @@ impl<'a> Renderer<'a> {
                     text: BLOCKQUOTE_PREFIX.to_string(),
                     style: Style {
                         fg: Some(self.theme.blockquote_bar),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 });
             }
             spans.append(&mut self.current_spans);
-            self.lines.push(Line { spans, meta });
+            self.lines.push(Line {
+                spans,
+                meta,
+                ..Default::default()
+            });
         }
     }
 
@@ -211,14 +215,23 @@ impl<'a> Renderer<'a> {
         }
         if self.in_blockquote {
             self.lines.push(Line {
-                spans: vec![StyledSpan {
-                    text: BLOCKQUOTE_PREFIX_TRIMMED.to_string(),
-                    style: Style {
-                        fg: Some(self.theme.blockquote_bar),
-                        ..Default::default()
+                spans: vec![
+                    StyledSpan {
+                        text: BLOCKQUOTE_PREFIX_TRIMMED.to_string(),
+                        style: Style {
+                            fg: Some(self.theme.blockquote_bar),
+                            ..Style::frame()
+                        },
                     },
-                }],
+                    // Zero-width content, so a copy keeps the blank line instead
+                    // of dropping the row as pure frame.
+                    StyledSpan {
+                        text: String::new(),
+                        style: Style::default(),
+                    },
+                ],
                 meta: LineMeta::None,
+                ..Default::default()
             });
         } else {
             self.lines.push(Line::empty());
@@ -302,7 +315,7 @@ impl<'a> Renderer<'a> {
             text: "  ╭─".to_string(),
             style: Style {
                 fg: Some(border_fg),
-                ..Default::default()
+                ..Style::frame()
             },
         }];
         if !label.is_empty() {
@@ -310,7 +323,7 @@ impl<'a> Renderer<'a> {
                 text: label,
                 style: Style {
                     fg: Some(label_fg),
-                    ..Default::default()
+                    ..Style::frame()
                 },
             });
         }
@@ -318,7 +331,7 @@ impl<'a> Renderer<'a> {
             text: format!("{}╮", "─".repeat(dashes_after)),
             style: Style {
                 fg: Some(border_fg),
-                ..Default::default()
+                ..Style::frame()
             },
         });
         self.lines.push(Line {
@@ -327,6 +340,7 @@ impl<'a> Renderer<'a> {
                 block_id,
                 diagram: false,
             },
+            ..Default::default()
         });
 
         // Code lines
@@ -336,14 +350,14 @@ impl<'a> Renderer<'a> {
                     text: "  │".to_string(),
                     style: Style {
                         fg: Some(border_fg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 },
                 StyledSpan {
                     text: " ".to_string(),
                     style: Style {
                         bg: Some(code_bg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 },
             ];
@@ -358,11 +372,12 @@ impl<'a> Renderer<'a> {
                     style: Style {
                         fg: Some(self.theme.line_number),
                         bg: Some(code_bg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 });
             }
 
+            let mut has_content = false;
             if let Ok(ranges) = highlighter.highlight_line(line_str, self.syntax_set) {
                 for (syn_style, text) in ranges {
                     let trimmed = text.trim_end_matches('\n').trim_end_matches('\r');
@@ -374,6 +389,7 @@ impl<'a> Renderer<'a> {
                             text: trimmed.to_string(),
                             style,
                         });
+                        has_content = true;
                     }
                 }
             } else {
@@ -386,6 +402,10 @@ impl<'a> Renderer<'a> {
                         ..Default::default()
                     },
                 });
+                has_content = true;
+            }
+            if !has_content {
+                spans.push(empty_code_content(code_bg));
             }
 
             let padding = content_width.saturating_sub(char_count) + 1;
@@ -393,14 +413,14 @@ impl<'a> Renderer<'a> {
                 text: " ".repeat(padding),
                 style: Style {
                     bg: Some(code_bg),
-                    ..Default::default()
+                    ..Style::frame()
                 },
             });
             spans.push(StyledSpan {
                 text: "│".to_string(),
                 style: Style {
                     fg: Some(border_fg),
-                    ..Default::default()
+                    ..Style::frame()
                 },
             });
 
@@ -410,6 +430,7 @@ impl<'a> Renderer<'a> {
                     block_id,
                     diagram: false,
                 },
+                ..Default::default()
             });
         }
 
@@ -419,13 +440,14 @@ impl<'a> Renderer<'a> {
                 text: format!("  ╰{}╯", "─".repeat(inner_width)),
                 style: Style {
                     fg: Some(border_fg),
-                    ..Default::default()
+                    ..Style::frame()
                 },
             }],
             meta: LineMeta::CodeContent {
                 block_id,
                 diagram: false,
             },
+            ..Default::default()
         });
     }
 
@@ -452,21 +474,21 @@ impl<'a> Renderer<'a> {
                     text: "  ╭─".to_string(),
                     style: Style {
                         fg: Some(border_fg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 },
                 StyledSpan {
                     text: label.to_string(),
                     style: Style {
                         fg: Some(label_fg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 },
                 StyledSpan {
                     text: format!("{}╮", "─".repeat(dashes_after)),
                     style: Style {
                         fg: Some(border_fg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 },
             ],
@@ -474,6 +496,7 @@ impl<'a> Renderer<'a> {
                 block_id,
                 diagram: true,
             },
+            ..Default::default()
         });
 
         // Diagram content rows
@@ -483,14 +506,14 @@ impl<'a> Renderer<'a> {
                     text: "  │".to_string(),
                     style: Style {
                         fg: Some(border_fg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 },
                 StyledSpan {
                     text: " ".to_string(),
                     style: Style {
                         bg: Some(code_bg),
-                        ..Default::default()
+                        ..Style::frame()
                     },
                 },
             ];
@@ -499,21 +522,25 @@ impl<'a> Renderer<'a> {
                 .iter()
                 .map(|s| UnicodeWidthStr::width(s.text.as_str()))
                 .sum();
-            spans.extend(row_spans.iter().cloned());
+            if row_spans.is_empty() {
+                spans.push(empty_code_content(code_bg));
+            } else {
+                spans.extend(row_spans.iter().cloned());
+            }
 
             let padding = content_width.saturating_sub(row_width) + 1;
             spans.push(StyledSpan {
                 text: " ".repeat(padding),
                 style: Style {
                     bg: Some(code_bg),
-                    ..Default::default()
+                    ..Style::frame()
                 },
             });
             spans.push(StyledSpan {
                 text: "│".to_string(),
                 style: Style {
                     fg: Some(border_fg),
-                    ..Default::default()
+                    ..Style::frame()
                 },
             });
 
@@ -523,6 +550,7 @@ impl<'a> Renderer<'a> {
                     block_id,
                     diagram: true,
                 },
+                ..Default::default()
             });
         }
 
@@ -532,13 +560,14 @@ impl<'a> Renderer<'a> {
                 text: format!("  ╰{}╯", "─".repeat(inner_width)),
                 style: Style {
                     fg: Some(border_fg),
-                    ..Default::default()
+                    ..Style::frame()
                 },
             }],
             meta: LineMeta::CodeContent {
                 block_id,
                 diagram: true,
             },
+            ..Default::default()
         });
     }
 
@@ -605,9 +634,12 @@ impl<'a> Renderer<'a> {
             *w = (*w).max(3);
         }
 
+        // Frame, not content: the rules and column separators are stripped from
+        // copied text. Cell padding deliberately stays content so a pasted table
+        // keeps its column alignment instead of collapsing to "ab".
         let border_style = Style {
             fg: Some(border_fg),
-            ..Default::default()
+            ..Style::frame()
         };
 
         let make_rule = |left: &str, mid: &str, right: &str, widths: &[usize]| -> Line {
@@ -625,6 +657,7 @@ impl<'a> Renderer<'a> {
                     style: border_style.clone(),
                 }],
                 meta: LineMeta::None,
+                ..Default::default()
             }
         };
 
@@ -709,6 +742,7 @@ impl<'a> Renderer<'a> {
                 self.lines.push(Line {
                     spans,
                     meta: LineMeta::None,
+                    ..Default::default()
                 });
             }
 
@@ -735,13 +769,18 @@ impl<'a> Renderer<'a> {
                         self.lines.push(Line {
                             spans: vec![StyledSpan {
                                 text: "─".repeat(self.width.min(60)),
+                                // Invented by the renderer — there is no rule in
+                                // the source, so it must not reach the clipboard.
+                                // `Event::Rule` below is the opposite case: that
+                                // one is a real `---` and stays content.
                                 style: Style {
                                     fg: Some(self.theme.heading_separator),
                                     dim: true,
-                                    ..Default::default()
+                                    ..Style::frame()
                                 },
                             }],
                             meta: LineMeta::None,
+                            ..Default::default()
                         });
                         self.push_empty_line();
                     } else {
@@ -817,10 +856,11 @@ impl<'a> Renderer<'a> {
                                 style: Style {
                                     fg: Some(self.theme.h1),
                                     dim: true,
-                                    ..Default::default()
+                                    ..Style::frame()
                                 },
                             }],
                             meta: LineMeta::None,
+                            ..Default::default()
                         });
                     }
                 }
@@ -842,9 +882,12 @@ impl<'a> Renderer<'a> {
                 self.in_blockquote = false;
                 // Remove trailing bar-only empty line left by paragraph end
                 if let Some(last) = self.lines.last() {
-                    let is_bar_only = last.spans.len() == 1
-                        && (last.spans[0].text == BLOCKQUOTE_PREFIX_TRIMMED
-                            || last.spans[0].text == BLOCKQUOTE_PREFIX);
+                    // The bar may be followed by the zero-width content marker
+                    // that `push_empty_line` adds.
+                    let is_bar_only = last.spans.split_first().is_some_and(|(bar, rest)| {
+                        (bar.text == BLOCKQUOTE_PREFIX_TRIMMED || bar.text == BLOCKQUOTE_PREFIX)
+                            && rest.iter().all(|s| s.text.is_empty())
+                    });
                     if is_bar_only {
                         self.lines.pop();
                     }
@@ -963,6 +1006,7 @@ impl<'a> Renderer<'a> {
                             row,
                             total_rows,
                         },
+                        ..Default::default()
                     });
                 }
 
@@ -1110,6 +1154,7 @@ impl<'a> Renderer<'a> {
                         },
                     }],
                     meta: LineMeta::SlideBreak,
+                    ..Default::default()
                 });
                 self.push_empty_line();
             }
@@ -1305,6 +1350,23 @@ fn wrap_cell(spans: &[StyledSpan], width: usize) -> Vec<Vec<StyledSpan>> {
     }
 
     lines
+}
+
+/// A zero-width content span for a code-block row that has no text of its own.
+///
+/// A blank line inside a fenced block produces no highlighted spans, which would
+/// leave the row built entirely from `Style::frame()` — indistinguishable from
+/// the block's top and bottom borders, so a copied selection would drop the
+/// blank line rather than preserve it. This marks the row as content without
+/// drawing anything or contributing a character to the copy.
+fn empty_code_content(code_bg: Color) -> StyledSpan {
+    StyledSpan {
+        text: String::new(),
+        style: Style {
+            bg: Some(code_bg),
+            ..Default::default()
+        },
+    }
 }
 
 fn syntect_to_style(syn: SynStyle) -> Style {
