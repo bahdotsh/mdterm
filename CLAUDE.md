@@ -20,10 +20,11 @@ cargo test               # run tests
 
 ## Architecture
 
-Thirteen source files in `src/`:
+Fourteen source files in `src/`:
 
 - **main.rs** — Entry point. Uses `clap` for CLI arg parsing, handles stdin/file input, dispatches to viewer (TTY), piped output, or HTML export.
 - **markdown.rs** — Stateful markdown renderer. Processes `pulldown-cmark` events into `(Vec<Line>, DocumentInfo)`. Handles syntax highlighting, math rendering (LaTeX→Unicode), image placeholders, line numbers, mermaid diagram rendering, and metadata tracking (headings, code blocks, slide breaks).
+- **highlight.rs** — Finds `==highlight==` delimiter pairs in the parsed events, as pulldown-cmark doesn't support them. The renderer turns them into a background color.
 - **style.rs** — Data types (`Style`, `StyledSpan`, `Line`, `LineMeta`, `DocumentInfo`) and word-wrapping logic. `LineMeta` tracks heading/code-block/slide metadata through wrapping.
 - **viewer.rs** — Interactive TUI with multiple view modes (Normal, Search, TOC, LinkPicker, FuzzyHeading, FilePicker, Help). Supports slide mode, auto-reload on file changes (via notify crate), multi-file switching, clipboard operations, regex search, overlay panels, and image rendering.
 - **file_picker.rs** — File picker model. Discovers Markdown files on a background thread (streamed over `mpsc`, drained by `poll()` on each event-loop tick), scores them with fuzzy subsequence matching, and tracks selection. Also converts paths for display (sanitized) and for opening (exact).

@@ -3387,10 +3387,7 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
                     } else if is_json_cursor {
                         Some(line_bg)
                     } else {
-                        line.spans
-                            .first()
-                            .and_then(|s| s.style.bg)
-                            .filter(|&bg| line.spans.iter().all(|s| s.style.bg == Some(bg)))
+                        code_fill_bg(line, theme)
                     };
                     if let Some(bg) = fill_bg {
                         queue!(
@@ -4702,6 +4699,17 @@ fn restyle_ranges(
     }
 
     result
+}
+
+/// Background to paint from the end of `line` to the right edge, if any.
+///
+/// Only rows made entirely of code background extend to the edge: diagram rows
+/// and the continuations of a wrapped code line. The background of inline code
+/// and highlights belongs to their text, even if they are alone on a line.
+fn code_fill_bg(line: &Line, theme: &Theme) -> Option<Color> {
+    let code_bg = Some(theme.code_bg);
+    (!line.spans.is_empty() && line.spans.iter().all(|s| s.style.bg == code_bg))
+        .then_some(theme.code_bg)
 }
 
 /// Overlays the mouse-selection highlight on already-styled spans.
@@ -6646,6 +6654,33 @@ mod tests {
         let mut frame = Vec::new();
         render_frame(&mut frame, state).unwrap();
         frame
+    }
+
+    #[test]
+    fn inline_backgrounds_do_not_fill_the_row() {
+        let long = format!("=={}==", "word ".repeat(40).trim_end());
+        for doc in ["==a b==", "`a b`", &long] {
+            let state = make_state(&[], doc, None);
+            assert!(
+                state
+                    .wrapped
+                    .iter()
+                    .all(|line| code_fill_bg(line, &state.theme).is_none()),
+                "{doc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_code_fills_the_row() {
+        let doc = format!("```\n{}\n```", "word ".repeat(60));
+        let state = make_state(&[], &doc, None);
+        assert!(
+            state
+                .wrapped
+                .iter()
+                .any(|line| code_fill_bg(line, &state.theme) == Some(state.theme.code_bg))
+        );
     }
 
     /// An escape sequence that `Screen` doesn't know turns every redraw into a
