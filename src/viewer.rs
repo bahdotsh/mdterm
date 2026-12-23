@@ -639,13 +639,11 @@ struct LinkEntry {
     text: String,
 }
 
-/// A label in the document and the text after it.
+/// A label in the document, with its text on one line.
 #[derive(Clone, Debug, PartialEq)]
 struct ReminderEntry {
     line_idx: usize,
-    /// Index of the label in the viewer's `LabelSet`.
-    label: u8,
-    text: String,
+    reminder: Reminder,
 }
 
 /// Longest text kept for a reminder; the overlay shows what fits of it.
@@ -657,7 +655,9 @@ fn collect_reminders(lines: &[Line], reminders: &[Reminder]) -> Vec<ReminderEntr
     for (line_idx, line) in lines.iter().enumerate() {
         for label in line.spans.iter().filter_map(|span| span.style.label) {
             // Wrapping can split a label, which then starts on the first line
-            line_of[label].get_or_insert(line_idx);
+            if let Some(first) = line_of.get_mut(label) {
+                first.get_or_insert(line_idx);
+            }
         }
     }
     reminders
@@ -667,8 +667,10 @@ fn collect_reminders(lines: &[Line], reminders: &[Reminder]) -> Vec<ReminderEntr
             let text = reminder.text.split_whitespace().collect::<Vec<_>>();
             Some(ReminderEntry {
                 line_idx: line_idx?,
-                label: reminder.label,
-                text: text.join(" ").chars().take(REMINDER_TEXT_CHARS).collect(),
+                reminder: Reminder {
+                    label: reminder.label,
+                    text: text.join(" ").chars().take(REMINDER_TEXT_CHARS).collect(),
+                },
             })
         })
         .collect()
@@ -4387,6 +4389,16 @@ fn render_toast_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Res
     Ok(())
 }
 
+/// Arrows that show in which directions a list has more entries.
+fn scroll_hint(scroll: usize, visible: usize, count: usize) -> &'static str {
+    match (scroll > 0, scroll + visible < count) {
+        (true, true) => " ▲▼ ",
+        (true, false) => " ▲ ",
+        (false, true) => " ▼ ",
+        (false, false) => "",
+    }
+}
+
 /// Place and size of a list overlay (contents, links, reminders), and its
 /// top and bottom borders. The rows are up to the overlay.
 #[derive(Clone, Copy)]
@@ -4564,14 +4576,7 @@ fn render_toc_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Resul
     }
 
     // Scroll indicators
-    let has_above = scroll > 0;
-    let has_below = scroll + visible_entries < entries.len();
-    let scroll_hint = match (has_above, has_below) {
-        (true, true) => " ▲▼ ",
-        (true, false) => " ▲ ",
-        (false, true) => " ▼ ",
-        (false, false) => "",
-    };
+    let scroll_hint = scroll_hint(scroll, visible_entries, entries.len());
 
     let navigate = state.keys.hint(
         Context::Toc,
@@ -4601,7 +4606,7 @@ fn render_reminders_overlay(stdout: &mut impl Write, state: &ViewerState) -> io:
     // The words line up, so that the texts after them start in one column
     let word_w = entries
         .iter()
-        .map(|entry| state.labels.word(entry.label).width() + 1)
+        .map(|entry| state.labels.word(entry.reminder.label).width() + 1)
         .max()
         .unwrap_or(0);
 
@@ -4631,14 +4636,16 @@ fn render_reminders_overlay(stdout: &mut impl Write, state: &ViewerState) -> io:
             (theme.overlay_bg, theme.overlay_text)
         };
         let marker = if is_selected { " ▸ " } else { "   " };
-        let (label_fg, label_bg) = state.labels.colors(entry.label, theme);
-        let word = format!("{}:", state.labels.word(entry.label));
+        let (label_fg, label_bg) = state.labels.colors(entry.reminder.label, theme);
+        let word = format!("{}:", state.labels.word(entry.reminder.label));
         let word = crate::picker_overlay::truncate_end(&word, inner.saturating_sub(marker.width()));
         let gap = (word_w + 1).saturating_sub(word.width());
         let used = marker.width() + word.width();
         let gap = gap.min(inner.saturating_sub(used));
-        let text =
-            crate::picker_overlay::truncate_end(&entry.text, inner.saturating_sub(used + gap));
+        let text = crate::picker_overlay::truncate_end(
+            &entry.reminder.text,
+            inner.saturating_sub(used + gap),
+        );
         let padding = inner.saturating_sub(used + gap + text.width());
 
         queue!(
@@ -4665,7 +4672,8 @@ fn render_reminders_overlay(stdout: &mut impl Write, state: &ViewerState) -> io:
         &[(&[Action::ScrollDown, Action::ScrollUp], "navigate")],
     );
     let footer = format!("{navigate}· Enter jump · Esc close ");
-    frame.draw_bottom(stdout, theme, &footer, "")
+    let scroll_hint = scroll_hint(state.reminder_scroll, visible_entries, entries.len());
+    frame.draw_bottom(stdout, theme, &footer, scroll_hint)
 }
 
 fn render_link_picker_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
@@ -4965,14 +4973,7 @@ fn render_fuzzy_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Res
     }
 
     // Scroll indicators
-    let has_above = scroll > 0;
-    let has_below = total > 0 && scroll + visible < total;
-    let scroll_hint = match (has_above, has_below) {
-        (true, true) => " ▲▼ ",
-        (true, false) => " ▲ ",
-        (false, true) => " ▼ ",
-        (false, false) => "",
-    };
+    let scroll_hint = scroll_hint(scroll, visible, total);
 
     let footer = " type to filter · ↑↓ select · Enter jump · Esc ";
     let footer_len = footer.chars().count() + scroll_hint.chars().count();
@@ -7549,7 +7550,12 @@ mod tests {
         state
             .reminder_entries
             .iter()
-            .map(|entry| (state.labels.word(entry.label).to_string(), &*entry.text))
+            .map(|entry| {
+                (
+                    state.labels.word(entry.reminder.label).to_string(),
+                    &*entry.reminder.text,
+                )
+            })
             .collect()
     }
 
@@ -7572,7 +7578,7 @@ mod tests {
 
         for entry in &state.reminder_entries {
             let line = &state.wrapped[entry.line_idx];
-            let word = format!("{}:", state.labels.word(entry.label));
+            let word = format!("{}:", state.labels.word(entry.reminder.label));
             assert!(line.spans.iter().any(|span| span.text == word), "{entry:?}");
         }
     }
@@ -7731,6 +7737,40 @@ mod tests {
             let expected = [("TODO".to_string(), ""), ("TODO".to_string(), "word")];
             assert_eq!(reminders(&state), expected, "{cols} columns");
         }
+    }
+
+    #[test]
+    fn reminders_list_shows_where_it_has_more() {
+        let mut state = make_state(&[], &"TODO: item\n\n".repeat(60), None);
+        key(&mut state, KeyCode::Char('r'));
+        let screen = screen_text(&mut state).join("\n");
+        assert!(screen.contains(" ▼ "), "{screen}");
+        key(&mut state, KeyCode::End);
+        let screen = screen_text(&mut state).join("\n");
+        assert!(screen.contains(" ▲ "), "{screen}");
+    }
+
+    #[test]
+    fn reminders_are_not_available_in_slide_mode() {
+        let mut state = make_state(&[], "TODO: a", None);
+        state.slide_mode = true;
+        state.rebuild();
+        key(&mut state, KeyCode::Char('r'));
+        assert_eq!(state.mode, ViewMode::Normal);
+        assert!(state.toast.is_none());
+    }
+
+    #[test]
+    fn a_label_without_a_reminder_is_left_out() {
+        let state = make_state(&[], "TODO: a\n\nTODO: b", None);
+        let known = &state.doc_info.reminders[..1];
+        assert_eq!(collect_reminders(&state.wrapped, known).len(), 1);
+    }
+
+    #[test]
+    fn copied_lists_have_every_line_of_their_items() {
+        let state = make_state(&[], "- a<br>b\n  - c\n- d", None);
+        assert_eq!(state.list_text(1), "  • a\n    b\n      • c\n  • d");
     }
 
     #[test]
