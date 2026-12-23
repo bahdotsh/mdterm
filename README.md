@@ -19,7 +19,7 @@ A terminal-based Markdown viewer written in Rust. Renders Markdown files with sy
 - **Clickable links** — OSC 8 hyperlinks in supporting terminals
 - **In-document search** — `/` to search with regex support, `n`/`N` to jump between matches
 - **Table of contents** — Press `o` to browse and jump to any heading
-- **File picker** — Start in a directory, search all nested `.md` files, and reopen it with `p`
+- **File picker** — Start in a directory, search all nested Markdown files, and reopen it with `p`
 - **Fuzzy heading search** — Press `:` to filter headings by name
 - **Heading jumps** — `[` / `]` to jump between sections
 - **Local file links** — Click or select relative markdown links to navigate between files, with `Backspace` to go back
@@ -115,17 +115,20 @@ mdterm README.md | less -R
 
 ### File Picker
 
-When launched without file arguments, mdterm opens a file picker rooted at the current directory. Passing a directory path opens the picker at that directory. Type to search across all nested `.md` paths; the query is matched as a fuzzy subsequence, so a path like `hello/world/a.md` can be found with `hellrlda.md`.
+When launched without file arguments, mdterm opens a file picker rooted at the current directory. Passing a directory path opens the picker at that directory. Type to search across all nested `.md` and `.markdown` paths; the query is matched as a fuzzy subsequence, so a path like `hello/world/a.md` can be found with `hellrlda.md`.
+
+The directory is scanned in the background. Hidden directories (except `.github`), `node_modules` and Cargo `target` directories are skipped, and the list is limited to 50,000 files.
 
 | Key | Action |
 |-----|--------|
 | Type text | Search Markdown files |
-| `Up` / `Down` | Select previous / next file |
+| `Up` / `Down`, `Ctrl+P` / `Ctrl+N` | Select previous / next file |
 | `Page Up` / `Page Down` | Move by page |
 | `Home` / `End` | Jump to first / last result |
 | `Enter` | Open selected file |
+| `Ctrl+U` | Clear search |
 | `F5` | Refresh file list |
-| `p` / `Esc` | Close picker after a file is open |
+| `Esc` | Close picker, or quit if no file is open yet |
 
 ### Slide Mode (`--slides`)
 

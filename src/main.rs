@@ -5,6 +5,7 @@ mod file_picker;
 mod image;
 mod json;
 mod markdown;
+mod picker_overlay;
 mod style;
 mod theme;
 mod viewer;
@@ -22,7 +23,7 @@ use clap::Parser;
     about = "Terminal Markdown viewer with style"
 )]
 struct Cli {
-    /// Markdown file(s) to view
+    /// Markdown file(s) to view, or a directory to pick from
     files: Vec<String>,
 
     /// Theme: dark or light
@@ -79,14 +80,12 @@ fn main() {
 
     // Read content: stdin, file(s), or prepare an interactive directory picker.
     let mut picker_root: Option<PathBuf> = None;
-    let mut start_in_picker = false;
     let (content, filename, files) = if cli.files.is_empty() {
         if stdin_is_terminal {
             if interactive && cli.export.is_none() {
                 let root = current_dir_or_exit();
                 let filename = file_picker::display_path(&root);
                 picker_root = Some(root);
-                start_in_picker = true;
                 (String::new(), filename, Vec::new())
             } else {
                 eprintln!("Usage: mdterm [OPTIONS] <FILE|DIRECTORY>...");
@@ -99,17 +98,21 @@ fn main() {
             let content = read_stdin_or_exit();
             (content, "<stdin>".to_string(), Vec::new())
         }
-    } else if Path::new(&cli.files[0]).is_dir() {
+    } else if let Some(dir) = cli.files.iter().find(|file| Path::new(file).is_dir()) {
+        if cli.files.len() > 1 {
+            eprintln!(
+                "Error: '{}' is a directory; pass either files or a single directory",
+                dir
+            );
+            process::exit(1);
+        }
         if !interactive || cli.export.is_some() {
             eprintln!("Error: directory picker requires an interactive terminal");
             process::exit(1);
         }
-        let root = Path::new(&cli.files[0])
-            .canonicalize()
-            .unwrap_or_else(|_| PathBuf::from(&cli.files[0]));
+        let root = PathBuf::from(dir);
         let filename = file_picker::display_path(&root);
         picker_root = Some(root);
-        start_in_picker = true;
         (String::new(), filename, Vec::new())
     } else {
         let path = &cli.files[0];
@@ -148,7 +151,6 @@ fn main() {
             line_numbers,
             width_override: if width > 0 { Some(width) } else { None },
             picker_root,
-            start_in_picker,
         };
         if let Err(e) = viewer::run(opts) {
             eprintln!("Viewer error: {}", e);
