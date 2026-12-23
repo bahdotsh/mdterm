@@ -65,6 +65,8 @@ struct Renderer<'a> {
     item_hangs: Vec<usize>,
     /// The marker of the innermost item is in `current_spans`, not flushed yet
     item_marker_pending: bool,
+    /// Whether display math was the last thing in the current paragraph.
+    after_display_math: bool,
     /// Number of list items and definitions open around the current blockquote
     blockquote_item_depth: usize,
 
@@ -157,6 +159,7 @@ impl<'a> Renderer<'a> {
             list_id: 0,
             item_hangs: Vec::new(),
             item_marker_pending: false,
+            after_display_math: false,
             blockquote_item_depth: 0,
             in_definition_term: false,
             first_term: false,
@@ -380,6 +383,7 @@ impl<'a> Renderer<'a> {
             // Text after the first line of a list item (a hard break or another
             // paragraph) lines up with the text after the marker.
             let has_marker = std::mem::take(&mut self.item_marker_pending);
+            let after_math = std::mem::take(&mut self.after_display_math);
             let hang = match self.item_hangs.last() {
                 Some(&hang) if has_marker => hang,
                 _ => self.text_column(),
@@ -393,6 +397,7 @@ impl<'a> Renderer<'a> {
                 meta,
                 hang,
                 starts_item: has_marker,
+                resumes_paragraph: after_math && !has_marker,
                 ..Default::default()
             });
         }
@@ -1110,9 +1115,10 @@ impl<'a> Renderer<'a> {
         }
 
         match event {
-            Event::Start(Tag::Paragraph) => {}
+            Event::Start(Tag::Paragraph) => self.after_display_math = false,
             Event::End(TagEnd::Paragraph) => {
                 self.flush_line();
+                self.after_display_math = false;
                 self.push_empty_line();
             }
 
@@ -1624,6 +1630,7 @@ impl<'a> Renderer<'a> {
                     self.flush_line();
                 }
                 self.push_empty_line();
+                self.after_display_math = true;
             }
 
             _ => {}

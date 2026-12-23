@@ -113,6 +113,9 @@ pub struct Line {
     /// Set on the line with the marker of a list item or definition. Wrapping
     /// keeps it on the first piece only.
     pub starts_item: bool,
+    /// Set on a line that goes on with a paragraph after display math, which
+    /// has a blank line below it. Wrapping keeps it on the first piece only.
+    pub resumes_paragraph: bool,
 }
 
 impl Line {
@@ -260,6 +263,7 @@ pub fn wrap_lines_with(lines: &[Line], width: usize, overflow: Overflow) -> Vec<
             let mut wrapped = wrap_hanging(&content_line, inner_width);
             if let Some(first) = wrapped.first_mut() {
                 first.starts_item = line.starts_item;
+                first.resumes_paragraph = line.resumes_paragraph;
             }
             let prefix_span = StyledSpan {
                 text: BLOCKQUOTE_PREFIX.to_string(),
@@ -274,6 +278,7 @@ pub fn wrap_lines_with(lines: &[Line], width: usize, overflow: Overflow) -> Vec<
             let mut wrapped = wrap_hanging(line, width);
             if let Some(first) = wrapped.first_mut() {
                 first.starts_item = line.starts_item;
+                first.resumes_paragraph = line.resumes_paragraph;
             }
             // Propagate metadata to all wrapped lines for clickable types
             // (ListItem, Heading) so click-to-copy works on continuation lines.

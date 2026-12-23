@@ -661,12 +661,24 @@ fn collect_reminders(lines: &[Line]) -> Vec<ReminderEntry> {
     let mut prev_label = None;
     // Whether the last line was a block of its own, like a heading
     let mut after_block = false;
+    // Whether the last line was blank
+    let mut after_blank = false;
     for (line_idx, line) in lines.iter().enumerate() {
         // An image has lines of its own, but the paragraph goes on after it
         if matches!(line.meta, LineMeta::Image { .. }) {
             continue;
         }
         let is_table = matches!(line.meta, LineMeta::Table);
+        // A blank line in a blockquote still has the bar
+        if !is_table
+            && line
+                .spans
+                .iter()
+                .all(|span| span.style.decoration || span.text.is_empty())
+        {
+            after_blank = true;
+            continue;
+        }
         let is_block = !matches!(
             line.meta,
             LineMeta::None | LineMeta::ListItem { .. } | LineMeta::TaskItem { .. }
@@ -676,8 +688,13 @@ fn collect_reminders(lines: &[Line]) -> Vec<ReminderEntry> {
             if open && let Some(entry) = entries.last_mut() {
                 entry.text.push_str(gap);
             }
+            // A label that wrapping has split has no whitespace at the break
+            if !gap.is_empty() {
+                prev_label = None;
+            }
         } else {
-            if is_block || after_block || line.starts_item || line.spans.is_empty() {
+            let new_paragraph = after_blank && !line.resumes_paragraph;
+            if is_block || after_block || line.starts_item || new_paragraph {
                 open = false;
             }
             prev_label = None;
@@ -686,6 +703,7 @@ fn collect_reminders(lines: &[Line]) -> Vec<ReminderEntry> {
             }
         }
         after_block = is_block;
+        after_blank = false;
         for span in &line.spans {
             if span.style.decoration {
                 // The rule between two cells of a table
@@ -2831,7 +2849,13 @@ fn handle_normal(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) -> 
         // Reminders
         KeyCode::Char('r') => {
             if state.reminder_entries.is_empty() {
-                state.set_toast("No labels such as TODO: in this document");
+                state.set_toast(if state.json_view.is_some() {
+                    "JSON files have no reminders"
+                } else if state.labels.is_empty() {
+                    "Labels are turned off"
+                } else {
+                    "No labels such as TODO: in this document"
+                });
             } else {
                 reset_cursor_shape(state);
                 // Start at the first label that is on screen or below it
@@ -4430,17 +4454,88 @@ fn render_toast_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Res
     Ok(())
 }
 
+/// Place and size of a list overlay (contents, links, reminders), and its
+/// top and bottom borders. The rows are up to the overlay.
+#[derive(Clone, Copy)]
+struct ListFrame {
+    x_off: usize,
+    y_off: usize,
+    box_w: usize,
+    visible_entries: usize,
+}
+
+impl ListFrame {
+    fn new(state: &ViewerState, count: usize) -> Self {
+        let width = state.cols as usize;
+        let box_w = (width * 2 / 3).max(30).min(width.saturating_sub(6));
+        let visible_entries = state.list_visible_entries(count);
+        let box_h = visible_entries + 2;
+        Self {
+            x_off: width.saturating_sub(box_w) / 2,
+            y_off: state.viewport().saturating_sub(box_h) / 2 + 1,
+            box_w,
+            visible_entries,
+        }
+    }
+
+    fn draw_top(&self, stdout: &mut impl Write, theme: &Theme, title: &str) -> io::Result<()> {
+        let room = self.box_w.saturating_sub(3);
+        let title = crate::picker_overlay::truncate_end(title, room);
+        let dashes = room.saturating_sub(title.width());
+        queue!(
+            stdout,
+            MoveTo(self.x_off as u16, self.y_off as u16),
+            SetBackgroundColor(theme.overlay_bg),
+            SetForegroundColor(theme.overlay_border),
+            Print("╭─"),
+            SetForegroundColor(theme.overlay_text),
+            Print(&title),
+            SetForegroundColor(theme.overlay_border),
+            Print(format!("{}╮", "─".repeat(dashes))),
+        )
+    }
+
+    /// `scroll_hint` goes after the footer, in the color of the text.
+    fn draw_bottom(
+        &self,
+        stdout: &mut impl Write,
+        theme: &Theme,
+        footer: &str,
+        scroll_hint: &str,
+    ) -> io::Result<()> {
+        let room = self.box_w.saturating_sub(3 + scroll_hint.width());
+        let footer = crate::picker_overlay::truncate_end(footer, room);
+        let dashes = room.saturating_sub(footer.width());
+        queue!(
+            stdout,
+            MoveTo(
+                self.x_off as u16,
+                (self.y_off + 1 + self.visible_entries) as u16
+            ),
+            SetBackgroundColor(theme.overlay_bg),
+            SetForegroundColor(theme.overlay_border),
+            Print("╰─"),
+            SetForegroundColor(theme.overlay_muted),
+            Print(&footer),
+            SetForegroundColor(theme.overlay_text),
+            Print(scroll_hint),
+            SetForegroundColor(theme.overlay_border),
+            Print(format!("{}╯", "─".repeat(dashes))),
+            SetAttribute(Attribute::Reset),
+        )
+    }
+}
+
 fn render_toc_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let theme = &state.theme;
     let entries = &state.toc_entries;
-    let width = state.cols as usize;
-    let viewport = state.viewport();
-
-    let box_w = (width * 2 / 3).max(30).min(width.saturating_sub(6));
-    let box_h = (entries.len() + 2).min(viewport.saturating_sub(4).max(3));
-    let visible_entries = box_h.saturating_sub(2).max(1);
-    let x_off = (width.saturating_sub(box_w)) / 2;
-    let y_off = (viewport.saturating_sub(box_h)) / 2 + 1;
+    let frame = ListFrame::new(state, entries.len());
+    let ListFrame {
+        x_off,
+        y_off,
+        box_w,
+        visible_entries,
+    } = frame;
 
     let scroll = state.toc_scroll;
 
@@ -4450,20 +4545,8 @@ fn render_toc_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Resul
         state.toc_selected + 1,
         entries.len()
     );
-    let title_len = title.chars().count();
-    let top_dashes = box_w.saturating_sub(3 + title_len);
 
-    queue!(
-        stdout,
-        MoveTo(x_off as u16, y_off as u16),
-        SetBackgroundColor(theme.overlay_bg),
-        SetForegroundColor(theme.overlay_border),
-        Print("╭─"),
-        SetForegroundColor(theme.overlay_text),
-        Print(&title),
-        SetForegroundColor(theme.overlay_border),
-        Print(format!("{}╮", "─".repeat(top_dashes))),
-    )?;
+    frame.draw_top(stdout, theme, &title)?;
 
     for i in 0..visible_entries {
         let entry_idx = scroll + i;
@@ -4562,64 +4645,25 @@ fn render_toc_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Resul
         &[(&[Action::ScrollDown, Action::ScrollUp], "navigate")],
     );
     let footer = format!("{navigate}· Enter jump · Esc close ");
-    let footer_len = footer.chars().count() + scroll_hint.chars().count();
-    let bot_dashes = box_w.saturating_sub(3 + footer_len);
-
-    queue!(
-        stdout,
-        MoveTo(x_off as u16, (y_off + 1 + visible_entries) as u16),
-        SetBackgroundColor(theme.overlay_bg),
-        SetForegroundColor(theme.overlay_border),
-        Print("╰─"),
-        SetForegroundColor(theme.overlay_muted),
-        Print(&footer),
-    )?;
-    if !scroll_hint.is_empty() {
-        queue!(
-            stdout,
-            SetForegroundColor(theme.overlay_text),
-            Print(scroll_hint),
-        )?;
-    }
-    queue!(
-        stdout,
-        SetForegroundColor(theme.overlay_border),
-        Print(format!("{}╯", "─".repeat(bot_dashes))),
-        SetAttribute(Attribute::Reset),
-    )?;
-
-    Ok(())
+    frame.draw_bottom(stdout, theme, &footer, scroll_hint)
 }
 
 fn render_reminders_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let theme = &state.theme;
     let entries = &state.reminder_entries;
-    let width = state.cols as usize;
-    let viewport = state.viewport();
-
-    let box_w = (width * 2 / 3).max(30).min(width.saturating_sub(6));
-    let visible_entries = state.reminders_visible_entries();
-    let box_h = visible_entries + 2;
-    let x_off = (width.saturating_sub(box_w)) / 2;
-    let y_off = (viewport.saturating_sub(box_h)) / 2 + 1;
+    let frame = ListFrame::new(state, entries.len());
+    let ListFrame {
+        x_off,
+        y_off,
+        box_w,
+        visible_entries,
+    } = frame;
     let inner = box_w.saturating_sub(2);
 
     let selected = state.reminder_selected;
     let title = format!(" Reminders ({}/{}) ", selected + 1, entries.len());
-    let title = crate::picker_overlay::truncate_end(&title, box_w.saturating_sub(3));
-    let top_dashes = box_w.saturating_sub(3 + title.width());
 
-    queue!(
-        stdout,
-        MoveTo(x_off as u16, y_off as u16),
-        SetBackgroundColor(theme.overlay_bg),
-        SetForegroundColor(theme.overlay_border),
-        Print("╭─"),
-        SetForegroundColor(theme.overlay_text),
-        Print(&title),
-        SetForegroundColor(theme.overlay_border),
-        Print(format!("{}╮", "─".repeat(top_dashes))),
-    )?;
+    frame.draw_top(stdout, theme, &title)?;
 
     // The words line up, so that the texts after them start in one column
     let word_w = entries
@@ -4688,54 +4732,25 @@ fn render_reminders_overlay(stdout: &mut impl Write, state: &ViewerState) -> io:
         &[(&[Action::ScrollDown, Action::ScrollUp], "navigate")],
     );
     let footer = format!("{navigate}· Enter jump · Esc close ");
-    let footer = crate::picker_overlay::truncate_end(&footer, box_w.saturating_sub(3));
-    let bot_dashes = box_w.saturating_sub(3 + footer.width());
-
-    queue!(
-        stdout,
-        MoveTo(x_off as u16, (y_off + 1 + visible_entries) as u16),
-        SetBackgroundColor(theme.overlay_bg),
-        SetForegroundColor(theme.overlay_border),
-        Print("╰─"),
-        SetForegroundColor(theme.overlay_muted),
-        Print(&footer),
-        SetForegroundColor(theme.overlay_border),
-        Print(format!("{}╯", "─".repeat(bot_dashes))),
-        SetAttribute(Attribute::Reset),
-    )?;
-
-    Ok(())
+    frame.draw_bottom(stdout, theme, &footer, "")
 }
 
 fn render_link_picker_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let theme = &state.theme;
     let entries = &state.link_entries;
-    let width = state.cols as usize;
-    let viewport = state.viewport();
-
-    let box_w = (width * 2 / 3).max(30).min(width.saturating_sub(6));
-    let visible_entries = state.link_picker_visible_entries();
-    let box_h = visible_entries + 2;
-    let x_off = (width.saturating_sub(box_w)) / 2;
-    let y_off = (viewport.saturating_sub(box_h)) / 2 + 1;
+    let frame = ListFrame::new(state, entries.len());
+    let ListFrame {
+        x_off,
+        y_off,
+        box_w,
+        visible_entries,
+    } = frame;
 
     let scroll = state.link_scroll;
 
     let title = format!(" Links ({}/{}) ", state.link_selected + 1, entries.len());
-    let title_len = title.chars().count();
-    let top_dashes = box_w.saturating_sub(3 + title_len);
 
-    queue!(
-        stdout,
-        MoveTo(x_off as u16, y_off as u16),
-        SetBackgroundColor(theme.overlay_bg),
-        SetForegroundColor(theme.overlay_border),
-        Print("╭─"),
-        SetForegroundColor(theme.overlay_text),
-        Print(&title),
-        SetForegroundColor(theme.overlay_border),
-        Print(format!("{}╮", "─".repeat(top_dashes))),
-    )?;
+    frame.draw_top(stdout, theme, &title)?;
 
     for i in 0..visible_entries {
         let entry_idx = scroll + i;
@@ -4842,23 +4857,7 @@ fn render_link_picker_overlay(stdout: &mut impl Write, state: &ViewerState) -> i
         &[(&[Action::ScrollDown, Action::ScrollUp], "navigate")],
     );
     let footer = format!("{navigate}· Enter open · Esc close ");
-    let footer_len = footer.chars().count();
-    let bot_dashes = box_w.saturating_sub(3 + footer_len);
-
-    queue!(
-        stdout,
-        MoveTo(x_off as u16, (y_off + 1 + visible_entries) as u16),
-        SetBackgroundColor(theme.overlay_bg),
-        SetForegroundColor(theme.overlay_border),
-        Print("╰─"),
-        SetForegroundColor(theme.overlay_muted),
-        Print(&footer),
-        SetForegroundColor(theme.overlay_border),
-        Print(format!("{}╯", "─".repeat(bot_dashes))),
-        SetAttribute(Attribute::Reset),
-    )?;
-
-    Ok(())
+    frame.draw_bottom(stdout, theme, &footer, "")
 }
 
 fn render_fuzzy_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
@@ -7724,6 +7723,20 @@ mod tests {
                 format!("- TODO: {long}  \n  {long}\n- next"),
                 format!("{long} {long}"),
             ),
+            // A blank line in a blockquote ends the paragraph as well
+            (format!("> TODO: {long}\n>\n> next"), long.to_string()),
+            // Display math has a blank line below it, but is in the paragraph
+            (
+                format!("TODO: a\n$$\nx\n$$\n{long}\n\nnext"),
+                format!("a x {long}"),
+            ),
+            (
+                format!("> TODO: a\n> $$x$$\n> {long}\n>\n> next"),
+                format!("a x {long}"),
+            ),
+            ("TODO: a $$x$$\n\nnext".to_string(), "a x".to_string()),
+            ("- TODO: a $$x$$\n- next".to_string(), "a x".to_string()),
+            ("- TODO: a $$x$$\n  > next".to_string(), "a x".to_string()),
             // Wrapping breaks a word that is too long without a space
             (format!("TODO: {}", "x".repeat(100)), "x".repeat(100)),
         ] {
@@ -7735,6 +7748,48 @@ mod tests {
                 assert_eq!(reminders(&state), expected, "{doc:?} at {cols} columns");
             }
         }
+    }
+
+    #[test]
+    fn repeated_labels_stay_apart_when_wrapped() {
+        let mut state = make_state(&[], "TODO: TODO: word", None);
+        // Narrower than the label, wrapping splits the label itself
+        for cols in [80, 8, 6, 5, 4] {
+            state.cols = cols;
+            state.rebuild();
+            let expected = [("TODO".to_string(), ""), ("TODO".to_string(), "word")];
+            assert_eq!(reminders(&state), expected, "{cols} columns");
+        }
+    }
+
+    #[test]
+    fn reminders_toast_says_why_the_list_is_empty() {
+        let toast = |state: &mut ViewerState| {
+            key(state, KeyCode::Char('r'));
+            assert_eq!(state.mode, ViewMode::Normal);
+            format!("{:?}", state.toast)
+        };
+        let mut state = make_state(&[], "plain", None);
+        assert!(toast(&mut state).contains("No labels"));
+
+        let mut state = make_state(&[], "TODO: a", None);
+        state.labels = LabelSet::none();
+        state.rebuild();
+        assert!(toast(&mut state).contains("turned off"));
+
+        let mut state = make_state(&[], "plain", None);
+        state.json_view = Some(crate::json::JsonViewState::new());
+        assert!(toast(&mut state).contains("JSON"));
+    }
+
+    #[test]
+    fn mouse_wheel_moves_through_the_reminders() {
+        let mut state = make_state(&[], "TODO: a\n\nTODO: b", None);
+        key(&mut state, KeyCode::Char('r'));
+        handle_event(&mut state, mouse(MouseEventKind::ScrollDown, 1, 2));
+        assert_eq!(state.reminder_selected, 1);
+        handle_event(&mut state, mouse(MouseEventKind::ScrollUp, 1, 2));
+        assert_eq!(state.reminder_selected, 0);
     }
 
     #[test]
