@@ -1,8 +1,7 @@
 //! Reminder labels such as `TODO:` and `FIXME:` in the text of a document.
 //!
 //! A label is a word from the `[labels]` table of the config file, followed by
-//! a colon. The renderer gives it a background color, and the viewer lists the
-//! labels of a document to jump to.
+//! a colon. The renderer gives it a background color.
 
 use std::ops::Range;
 
@@ -213,6 +212,18 @@ pub struct Mark {
     pub label: u8,
 }
 
+/// The end of the bare URL whose scheme ends at `colon`, if there is one there.
+///
+/// Stops at characters a URL can't have, and at `|`, which ends a table cell.
+fn url_end(source: &str, colon: usize) -> Option<usize> {
+    let rest = &source[colon..];
+    if !rest.starts_with("://") {
+        return None;
+    }
+    let len = rest.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '|'));
+    Some(colon + len.unwrap_or(rest.len()))
+}
+
 /// Finds the labels in a parsed document, sorted by source offset.
 ///
 /// Only prose has labels: code, metadata, bare URLs and the alternative text
@@ -225,6 +236,8 @@ pub fn find(source: &str, events: &[(Event, Range<usize>)], labels: &LabelSet) -
     }
     // Elements whose text is not shown as prose
     let mut skipped_depth = 0usize;
+    // End of the last bare URL, which can span events
+    let mut url = 0usize;
 
     for (event, range) in events {
         match event {
@@ -240,6 +253,13 @@ pub fn find(source: &str, events: &[(Event, Range<usize>)], labels: &LabelSet) -
                     // The word can start in the text before this event, as in
                     // `my_TODO:`, where the parser splits at the underscore
                     let end = range.start + colon;
+                    if end < url {
+                        continue;
+                    }
+                    if let Some(url_end) = url_end(source, end) {
+                        url = url_end;
+                        continue;
+                    }
                     if let Some((label, word)) = labels.ending(&source[..end]) {
                         let start = end - word.len();
                         if start >= range.start {
@@ -305,6 +325,9 @@ mod tests {
             "(TODO: in brackets)",
             "| a |\n|---|\n| TODO: cell |",
             "[TODO: link](https://example.com)",
+            "TODO:no space",
+            "https://example.com/a:b TODO: after a URL",
+            "| a | b |\n|---|---|\n|http://x|TODO: cell|",
         ] {
             assert_eq!(found(input), ["TODO:"], "{input:?}");
         }
@@ -336,6 +359,9 @@ mod tests {
             "    TODO: a",
             "![TODO: a](image.png)",
             "<https://example.com/?TODO:1>",
+            "http://TODO:8080/x",
+            "https://example.com/?my_x=1&TODO:1:TODO:2",
+            "TODO://x",
             "&#84;ODO: a",
         ] {
             assert!(found(input).is_empty(), "{input:?}");
@@ -372,6 +398,12 @@ mod tests {
                 assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}");
             }
         }
+    }
+
+    #[test]
+    fn words_can_have_underscores() {
+        let (labels, _) = config("[labels]\nFIX_ME = \"fixme\"");
+        assert_eq!(found_with("a FIX_ME: b", &labels), ["FIX_ME:"]);
     }
 
     #[test]
