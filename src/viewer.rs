@@ -21,7 +21,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::file_picker::{FilePickerState, listed_path, openable_path, sanitize_for_terminal};
 use crate::keymap::{Action, Context, KeyMap};
 use crate::markdown::SyntectRes;
-use crate::screen::{Area, Screen, TAB_STOP};
+use crate::screen::{Area, Screen};
 use crate::style::{DocumentInfo, Line, LineMeta, Style, StyledSpan, wrap_lines};
 use crate::theme::Theme;
 
@@ -3491,11 +3491,7 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
                     let prefix = "[ Loading: ";
                     let suffix = " ]";
                     let max_inner = content_width.saturating_sub(prefix.len() + suffix.len());
-                    let truncated: String = label_text
-                        .chars()
-                        .map(|c| if c == '\t' { ' ' } else { c })
-                        .take(max_inner)
-                        .collect();
+                    let truncated: String = label_text.chars().take(max_inner).collect();
                     let label = format!("{prefix}{truncated}{suffix}");
                     let label_len = label.chars().count();
                     let pad = content_width.saturating_sub(label_len) / 2;
@@ -5011,6 +5007,8 @@ fn apply_search_highlights(
         }
     })
 }
+
+const TAB_STOP: usize = 8;
 
 /// Replaces tabs with spaces up to the next tab stop, for text at column `col` of
 /// the frame. The terminal's own stops don't move with a centered frame.

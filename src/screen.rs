@@ -6,6 +6,7 @@
 //! is drawn into memory, replayed onto a grid of cells, and only the cells that
 //! differ from the previous frame are written, each at most once.
 
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::rc::Rc;
 
@@ -16,8 +17,6 @@ use crossterm::{
     terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-
-pub const TAB_STOP: usize = 8;
 
 /// Stands for a part of an image in the Kitty protocol, see `image.rs`.
 const KITTY_PLACEHOLDER: char = '\u{10EEEE}';
@@ -81,13 +80,18 @@ impl Screen {
         // Frames sent as is aren't cut at `cols`, and what is there is unknown at first.
         let clear_margins = next.is_none() || self.shown.is_none();
         let mut body = match &next {
-            Some(next) => next.diff(self.shown.as_ref())?,
+            Some(next) => shift_right(next.diff(self.shown.as_ref())?.into(), left),
             // Image escapes can't be expressed as cells: send the frame as is.
-            None => frame.to_vec(),
+            None => {
+                let mut body = shift_right(frame.into(), left);
+                // The terminal's tab stops don't move with the frame. `Pen::put`
+                // makes tabs one column too. Image data never contains any.
+                body.iter_mut()
+                    .filter(|b| **b == b'\t')
+                    .for_each(|b| *b = b' ');
+                body
+            }
         };
-        if left > 0 {
-            body = shift_right(&body, left);
-        }
         if clear_margins && term_cols > cols {
             queue!(body, SetAttribute(Attribute::Reset))?;
             for row in 0..rows {
@@ -119,9 +123,12 @@ impl Screen {
 
 /// Moves a frame `left` columns to the right. Every row and image is positioned
 /// with `ESC [ row ; col H`, so only those sequences have to change.
-fn shift_right(frame: &[u8], left: u16) -> Vec<u8> {
+fn shift_right(frame: Cow<[u8]>, left: u16) -> Vec<u8> {
+    if left == 0 {
+        return frame.into_owned();
+    }
     let mut out = Vec::with_capacity(frame.len() + frame.len() / 16);
-    let mut rest = frame;
+    let mut rest = &*frame;
     while let Some(esc) = rest.iter().position(|&b| b == b'\x1b') {
         let (before, seq) = rest.split_at(esc);
         out.extend_from_slice(before);
@@ -398,14 +405,7 @@ impl Pen {
     }
 
     fn put(&mut self, c: char) {
-        if c == '\t' {
-            let stop = (self.col / TAB_STOP + 1) * TAB_STOP;
-            while self.col < stop.min(self.grid.cols) {
-                self.draw(Glyph::Char(' '), 1);
-            }
-            return;
-        }
-        // Control chars count as one column in the layout, so keep it aligned.
+        // Control chars, tabs included, count as one column in the layout, so keep it aligned.
         let c = if c.is_control() { ' ' } else { c };
         if !c.is_ascii() && self.combine(c) {
             return;
@@ -664,7 +664,7 @@ mod tests {
 
     #[test]
     fn shifting_changes_only_cursor_positions() {
-        let shift = |s: &str| String::from_utf8(shift_right(s.as_bytes(), 5)).unwrap();
+        let shift = |s: &str| String::from_utf8(shift_right(s.as_bytes().into(), 5)).unwrap();
         assert_eq!(shift("a\x1b[2;3Hb\x1b[12;1H"), "a\x1b[2;8Hb\x1b[12;6H");
         for same in [
             "",
@@ -731,9 +731,14 @@ mod tests {
     }
 
     #[test]
-    fn tabs_advance_to_the_next_stop_and_controls_keep_their_column() {
-        assert_eq!(rows(&grid("ab\tc"))[0], "ab      c ");
+    fn control_chars_take_one_column() {
+        assert_eq!(rows(&grid("ab\tc"))[0], "ab c      ");
         assert_eq!(rows(&grid("a\rb"))[0], "a b       ");
+
+        // Tabs also do in a frame that is sent as is.
+        let image = "\x1b]1337;File=inline=1:AA\x07";
+        let out = present(&mut Screen::default(), &format!("ab\tc{image}"));
+        assert!(out.contains(&format!("ab c{image}")), "{out:?}");
     }
 
     #[test]
