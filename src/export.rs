@@ -122,6 +122,11 @@ fn write_html(out: &mut impl Write, content: &str, width: usize, theme: &Theme, 
 fn color_css(c: Color) -> String {
     match c {
         Color::Rgb { r, g, b } => format!("#{:02x}{:02x}{:02x}", r, g, b),
+        // From an ANSI escape sequence in the source
+        Color::AnsiValue(index) => {
+            let (r, g, b) = crate::ansi::palette_rgb(index);
+            format!("#{:02x}{:02x}{:02x}", r, g, b)
+        }
         _ => "#000".into(),
     }
 }
