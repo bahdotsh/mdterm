@@ -24,7 +24,8 @@ use crate::label::LabelSet;
 use crate::markdown::{RenderOptions, SyntectRes};
 use crate::screen::{Area, Screen};
 use crate::style::{
-    DocumentInfo, Line, LineMeta, Overflow, Style, StyledSpan, slice_columns, wrap_lines_with,
+    DocumentInfo, Line, LineMeta, Overflow, Reminder, Style, StyledSpan, slice_columns,
+    wrap_lines_with,
 };
 use crate::theme::Theme;
 
@@ -286,6 +287,7 @@ enum ViewMode {
     Search,
     Toc,
     LinkPicker,
+    Reminders,
     FuzzyHeading,
     FilePicker,
     Help,
@@ -469,6 +471,7 @@ fn key_context(state: &ViewerState) -> Context {
         ViewMode::Help => Context::Help,
         ViewMode::Toc => Context::Toc,
         ViewMode::LinkPicker => Context::Links,
+        ViewMode::Reminders => Context::Reminders,
         ViewMode::Search | ViewMode::FuzzyHeading | ViewMode::FilePicker => Context::Text,
     }
 }
@@ -531,6 +534,11 @@ struct ViewerState {
     link_entries: Vec<LinkEntry>,
     link_selected: usize,
     link_scroll: usize,
+
+    // Reminders: the labels of the document, such as `TODO:`
+    reminder_entries: Vec<ReminderEntry>,
+    reminder_selected: usize,
+    reminder_scroll: usize,
 
     // Fuzzy heading search
     fuzzy_input: String,
@@ -631,6 +639,43 @@ struct LinkEntry {
     text: String,
 }
 
+/// A label in the document, with its text on one line.
+#[derive(Clone, Debug, PartialEq)]
+struct ReminderEntry {
+    line_idx: usize,
+    reminder: Reminder,
+}
+
+/// Longest text kept for a reminder; the overlay shows what fits of it.
+const REMINDER_TEXT_CHARS: usize = 240;
+
+/// Finds the line each label of the document starts on.
+fn collect_reminders(lines: &[Line], reminders: &[Reminder]) -> Vec<ReminderEntry> {
+    let mut line_of = vec![None; reminders.len()];
+    for (line_idx, line) in lines.iter().enumerate() {
+        for label in line.spans.iter().filter_map(|span| span.style.label) {
+            // Wrapping can split a label, which then starts on the first line
+            if let Some(first) = line_of.get_mut(label) {
+                first.get_or_insert(line_idx);
+            }
+        }
+    }
+    reminders
+        .iter()
+        .zip(line_of)
+        .filter_map(|(reminder, line_idx)| {
+            let text = reminder.text.split_whitespace().collect::<Vec<_>>();
+            Some(ReminderEntry {
+                line_idx: line_idx?,
+                reminder: Reminder {
+                    label: reminder.label,
+                    text: text.join(" ").chars().take(REMINDER_TEXT_CHARS).collect(),
+                },
+            })
+        })
+        .collect()
+}
+
 /// The display width is a maximum, so a narrower terminal wins.
 fn limit_cols(term_cols: u16, max_width: Option<usize>) -> u16 {
     max_width.map_or(term_cols, |max| max.min(term_cols as usize) as u16)
@@ -661,9 +706,7 @@ impl ViewerState {
             theme: opts.theme,
             alternate_theme: opts.alternate_theme,
             wrapped: Vec::new(),
-            doc_info: DocumentInfo {
-                code_blocks: Vec::new(),
-            },
+            doc_info: DocumentInfo::default(),
             offset: 0,
             h_offset: 0,
             cols: limit_cols(cols, opts.width_override),
@@ -685,6 +728,9 @@ impl ViewerState {
             link_entries: Vec::new(),
             link_selected: 0,
             link_scroll: 0,
+            reminder_entries: Vec::new(),
+            reminder_selected: 0,
+            reminder_scroll: 0,
             fuzzy_input: String::new(),
             fuzzy_selected: 0,
             fuzzy_scroll: 0,
@@ -774,7 +820,28 @@ impl ViewerState {
     }
 
     fn link_picker_visible_entries(&self) -> usize {
-        let count = self.link_entries.len();
+        self.list_visible_entries(self.link_entries.len())
+    }
+
+    fn reminders_visible_entries(&self) -> usize {
+        self.list_visible_entries(self.reminder_entries.len())
+    }
+
+    /// Keeps the selected reminder in the list and on screen, and the list free
+    /// of blank rows, after a key press, reload or resize.
+    fn clamp_reminders(&mut self) {
+        let count = self.reminder_entries.len();
+        let visible = self.reminders_visible_entries();
+        self.reminder_selected = self.reminder_selected.min(count.saturating_sub(1));
+        self.reminder_scroll = self
+            .reminder_scroll
+            .min(count.saturating_sub(visible))
+            .max((self.reminder_selected + 1).saturating_sub(visible))
+            .min(self.reminder_selected);
+    }
+
+    /// Rows a list overlay with `count` entries shows at once.
+    fn list_visible_entries(&self, count: usize) -> usize {
         let viewport = self.viewport();
         let box_h = (count + 2).min(viewport.saturating_sub(4).max(3));
         box_h.saturating_sub(2).max(1)
@@ -1221,6 +1288,12 @@ impl ViewerState {
                     prev_url = None;
                 }
             }
+        }
+
+        self.reminder_entries = collect_reminders(&self.wrapped, &self.doc_info.reminders);
+        self.clamp_reminders();
+        if self.reminder_entries.is_empty() && self.mode == ViewMode::Reminders {
+            self.set_mode(ViewMode::Normal);
         }
 
         // Build slide boundaries
@@ -1871,6 +1944,16 @@ fn handle_event(state: &mut ViewerState, mut ev: Event) -> bool {
                         state.dirty = true;
                     }
                 }
+                ViewMode::Reminders => {
+                    let prev = (state.reminder_selected, state.reminder_scroll, state.mode);
+                    let prev_offset = state.offset;
+                    handle_reminders(state, ke.code);
+                    if (state.reminder_selected, state.reminder_scroll, state.mode) != prev
+                        || state.offset != prev_offset
+                    {
+                        state.dirty = true;
+                    }
+                }
                 ViewMode::FuzzyHeading => {
                     let prev = (
                         state.fuzzy_selected,
@@ -1903,6 +1986,7 @@ fn handle_event(state: &mut ViewerState, mut ev: Event) -> bool {
                 let prev_slide = state.current_slide;
                 let prev_help = state.help_scroll;
                 let prev_toc = (state.toc_selected, state.toc_scroll);
+                let prev_reminders = (state.reminder_selected, state.reminder_scroll);
                 let prev_fuzzy = (state.fuzzy_selected, state.fuzzy_scroll);
                 let prev_picker = state.file_picker.as_ref().map(|p| (p.selected, p.scroll));
                 match state.mode {
@@ -1915,6 +1999,9 @@ fn handle_event(state: &mut ViewerState, mut ev: Event) -> bool {
                     }
                     ViewMode::Toc => {
                         handle_toc(state, KeyCode::Down);
+                    }
+                    ViewMode::Reminders => {
+                        handle_reminders(state, KeyCode::Down);
                     }
                     ViewMode::FuzzyHeading => {
                         handle_fuzzy(state, KeyCode::Down, KeyModifiers::empty());
@@ -1936,6 +2023,7 @@ fn handle_event(state: &mut ViewerState, mut ev: Event) -> bool {
                     || state.current_slide != prev_slide
                     || state.help_scroll != prev_help
                     || (state.toc_selected, state.toc_scroll) != prev_toc
+                    || (state.reminder_selected, state.reminder_scroll) != prev_reminders
                     || (state.fuzzy_selected, state.fuzzy_scroll) != prev_fuzzy
                     || state.file_picker.as_ref().map(|p| (p.selected, p.scroll)) != prev_picker
                 {
@@ -1947,6 +2035,7 @@ fn handle_event(state: &mut ViewerState, mut ev: Event) -> bool {
                 let prev_slide = state.current_slide;
                 let prev_help = state.help_scroll;
                 let prev_toc = (state.toc_selected, state.toc_scroll);
+                let prev_reminders = (state.reminder_selected, state.reminder_scroll);
                 let prev_fuzzy = (state.fuzzy_selected, state.fuzzy_scroll);
                 let prev_picker = state.file_picker.as_ref().map(|p| (p.selected, p.scroll));
                 match state.mode {
@@ -1955,6 +2044,9 @@ fn handle_event(state: &mut ViewerState, mut ev: Event) -> bool {
                     }
                     ViewMode::Toc => {
                         handle_toc(state, KeyCode::Up);
+                    }
+                    ViewMode::Reminders => {
+                        handle_reminders(state, KeyCode::Up);
                     }
                     ViewMode::FuzzyHeading => {
                         handle_fuzzy(state, KeyCode::Up, KeyModifiers::empty());
@@ -1973,6 +2065,7 @@ fn handle_event(state: &mut ViewerState, mut ev: Event) -> bool {
                     || state.current_slide != prev_slide
                     || state.help_scroll != prev_help
                     || (state.toc_selected, state.toc_scroll) != prev_toc
+                    || (state.reminder_selected, state.reminder_scroll) != prev_reminders
                     || (state.fuzzy_selected, state.fuzzy_scroll) != prev_fuzzy
                     || state.file_picker.as_ref().map(|p| (p.selected, p.scroll)) != prev_picker
                 {
@@ -2690,6 +2783,32 @@ fn handle_normal(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) -> 
             state.set_mode(ViewMode::LinkPicker);
         }
 
+        // Reminders
+        KeyCode::Char('r') => {
+            if state.reminder_entries.is_empty() {
+                state.set_toast(if state.json_view.is_some() {
+                    "JSON files have no reminders"
+                } else if state.labels.is_empty() {
+                    "Labels are turned off"
+                } else {
+                    "No labels such as TODO: in this document"
+                });
+            } else {
+                reset_cursor_shape(state);
+                // Start at the first label that is on screen or below it
+                let count = state.reminder_entries.len();
+                let selected = state
+                    .reminder_entries
+                    .iter()
+                    .position(|entry| entry.line_idx >= state.offset)
+                    .unwrap_or(count - 1);
+                state.reminder_selected = selected;
+                state.reminder_scroll = 0;
+                state.clamp_reminders();
+                state.set_mode(ViewMode::Reminders);
+            }
+        }
+
         // Fuzzy heading search
         KeyCode::Char(':') if !state.toc_entries.is_empty() => {
             reset_cursor_shape(state);
@@ -2867,9 +2986,7 @@ fn handle_toc(state: &mut ViewerState, code: KeyCode) {
         return;
     }
 
-    let viewport = state.viewport();
-    let box_h = (count + 2).min(viewport.saturating_sub(4).max(3));
-    let visible_entries = box_h.saturating_sub(2).max(1);
+    let visible_entries = state.list_visible_entries(count);
 
     match code {
         KeyCode::Esc | KeyCode::Char('o') | KeyCode::Char('q') => {
@@ -3065,6 +3182,48 @@ fn handle_link_picker(state: &mut ViewerState, code: KeyCode) {
     } else if state.link_selected < state.link_scroll {
         state.link_scroll = state.link_selected;
     }
+}
+
+fn handle_reminders(state: &mut ViewerState, code: KeyCode) {
+    let count = state.reminder_entries.len();
+    if count == 0 {
+        state.set_mode(ViewMode::Normal);
+        return;
+    }
+
+    let visible_entries = state.reminders_visible_entries();
+
+    match code {
+        KeyCode::Esc | KeyCode::Char('r') | KeyCode::Char('q') => {
+            state.set_mode(ViewMode::Normal);
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.reminder_selected = state.reminder_selected.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') if state.reminder_selected + 1 < count => {
+            state.reminder_selected += 1;
+        }
+        KeyCode::PageUp => {
+            state.reminder_selected = state.reminder_selected.saturating_sub(visible_entries);
+        }
+        KeyCode::PageDown => {
+            state.reminder_selected = (state.reminder_selected + visible_entries).min(count - 1);
+        }
+        KeyCode::Home | KeyCode::Char('g') => {
+            state.reminder_selected = 0;
+        }
+        KeyCode::End | KeyCode::Char('G') => {
+            state.reminder_selected = count - 1;
+        }
+        KeyCode::Enter => {
+            let target = state.reminder_entries[state.reminder_selected].line_idx;
+            state.offset = target.min(state.max_offset());
+            state.set_mode(ViewMode::Normal);
+        }
+        _ => {}
+    }
+
+    state.clamp_reminders();
 }
 
 fn handle_fuzzy(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) {
@@ -3829,6 +3988,7 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
     match state.mode {
         ViewMode::Toc => render_toc_overlay(stdout, state)?,
         ViewMode::LinkPicker => render_link_picker_overlay(stdout, state)?,
+        ViewMode::Reminders => render_reminders_overlay(stdout, state)?,
         ViewMode::FuzzyHeading => render_fuzzy_overlay(stdout, state)?,
         ViewMode::FilePicker => {
             let visible = state.file_picker_visible_entries();
@@ -4229,17 +4389,98 @@ fn render_toast_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Res
     Ok(())
 }
 
+/// Arrows that show in which directions a list has more entries.
+fn scroll_hint(scroll: usize, visible: usize, count: usize) -> &'static str {
+    match (scroll > 0, scroll + visible < count) {
+        (true, true) => " ▲▼ ",
+        (true, false) => " ▲ ",
+        (false, true) => " ▼ ",
+        (false, false) => "",
+    }
+}
+
+/// Place and size of a list overlay (contents, links, reminders), and its
+/// top and bottom borders. The rows are up to the overlay.
+#[derive(Clone, Copy)]
+struct ListFrame {
+    x_off: usize,
+    y_off: usize,
+    box_w: usize,
+    visible_entries: usize,
+}
+
+impl ListFrame {
+    fn new(state: &ViewerState, count: usize) -> Self {
+        let width = state.cols as usize;
+        let box_w = (width * 2 / 3).max(30).min(width.saturating_sub(6));
+        let visible_entries = state.list_visible_entries(count);
+        let box_h = visible_entries + 2;
+        Self {
+            x_off: width.saturating_sub(box_w) / 2,
+            y_off: state.viewport().saturating_sub(box_h) / 2 + 1,
+            box_w,
+            visible_entries,
+        }
+    }
+
+    fn draw_top(&self, stdout: &mut impl Write, theme: &Theme, title: &str) -> io::Result<()> {
+        let room = self.box_w.saturating_sub(3);
+        let title = crate::picker_overlay::truncate_end(title, room);
+        let dashes = room.saturating_sub(title.width());
+        queue!(
+            stdout,
+            MoveTo(self.x_off as u16, self.y_off as u16),
+            SetBackgroundColor(theme.overlay_bg),
+            SetForegroundColor(theme.overlay_border),
+            Print("╭─"),
+            SetForegroundColor(theme.overlay_text),
+            Print(&title),
+            SetForegroundColor(theme.overlay_border),
+            Print(format!("{}╮", "─".repeat(dashes))),
+        )
+    }
+
+    /// `scroll_hint` goes after the footer, in the color of the text.
+    fn draw_bottom(
+        &self,
+        stdout: &mut impl Write,
+        theme: &Theme,
+        footer: &str,
+        scroll_hint: &str,
+    ) -> io::Result<()> {
+        let room = self.box_w.saturating_sub(3 + scroll_hint.width());
+        let footer = crate::picker_overlay::truncate_end(footer, room);
+        let dashes = room.saturating_sub(footer.width());
+        queue!(
+            stdout,
+            MoveTo(
+                self.x_off as u16,
+                (self.y_off + 1 + self.visible_entries) as u16
+            ),
+            SetBackgroundColor(theme.overlay_bg),
+            SetForegroundColor(theme.overlay_border),
+            Print("╰─"),
+            SetForegroundColor(theme.overlay_muted),
+            Print(&footer),
+            SetForegroundColor(theme.overlay_text),
+            Print(scroll_hint),
+            SetForegroundColor(theme.overlay_border),
+            Print(format!("{}╯", "─".repeat(dashes))),
+            SetAttribute(Attribute::Reset),
+        )
+    }
+}
+
 fn render_toc_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let theme = &state.theme;
     let entries = &state.toc_entries;
-    let width = state.cols as usize;
-    let viewport = state.viewport();
-
-    let box_w = (width * 2 / 3).max(30).min(width.saturating_sub(6));
-    let box_h = (entries.len() + 2).min(viewport.saturating_sub(4).max(3));
-    let visible_entries = box_h.saturating_sub(2).max(1);
-    let x_off = (width.saturating_sub(box_w)) / 2;
-    let y_off = (viewport.saturating_sub(box_h)) / 2 + 1;
+    let frame = ListFrame::new(state, entries.len());
+    let ListFrame {
+        x_off,
+        y_off,
+        box_w,
+        visible_entries,
+    } = frame;
 
     let scroll = state.toc_scroll;
 
@@ -4249,20 +4490,8 @@ fn render_toc_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Resul
         state.toc_selected + 1,
         entries.len()
     );
-    let title_len = title.chars().count();
-    let top_dashes = box_w.saturating_sub(3 + title_len);
 
-    queue!(
-        stdout,
-        MoveTo(x_off as u16, y_off as u16),
-        SetBackgroundColor(theme.overlay_bg),
-        SetForegroundColor(theme.overlay_border),
-        Print("╭─"),
-        SetForegroundColor(theme.overlay_text),
-        Print(&title),
-        SetForegroundColor(theme.overlay_border),
-        Print(format!("{}╮", "─".repeat(top_dashes))),
-    )?;
+    frame.draw_top(stdout, theme, &title)?;
 
     for i in 0..visible_entries {
         let entry_idx = scroll + i;
@@ -4347,78 +4576,122 @@ fn render_toc_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Resul
     }
 
     // Scroll indicators
-    let has_above = scroll > 0;
-    let has_below = scroll + visible_entries < entries.len();
-    let scroll_hint = match (has_above, has_below) {
-        (true, true) => " ▲▼ ",
-        (true, false) => " ▲ ",
-        (false, true) => " ▼ ",
-        (false, false) => "",
-    };
+    let scroll_hint = scroll_hint(scroll, visible_entries, entries.len());
 
     let navigate = state.keys.hint(
         Context::Toc,
         &[(&[Action::ScrollDown, Action::ScrollUp], "navigate")],
     );
     let footer = format!("{navigate}· Enter jump · Esc close ");
-    let footer_len = footer.chars().count() + scroll_hint.chars().count();
-    let bot_dashes = box_w.saturating_sub(3 + footer_len);
+    frame.draw_bottom(stdout, theme, &footer, scroll_hint)
+}
 
-    queue!(
-        stdout,
-        MoveTo(x_off as u16, (y_off + 1 + visible_entries) as u16),
-        SetBackgroundColor(theme.overlay_bg),
-        SetForegroundColor(theme.overlay_border),
-        Print("╰─"),
-        SetForegroundColor(theme.overlay_muted),
-        Print(&footer),
-    )?;
-    if !scroll_hint.is_empty() {
+fn render_reminders_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
+    let theme = &state.theme;
+    let entries = &state.reminder_entries;
+    let frame = ListFrame::new(state, entries.len());
+    let ListFrame {
+        x_off,
+        y_off,
+        box_w,
+        visible_entries,
+    } = frame;
+    let inner = box_w.saturating_sub(2);
+
+    let selected = state.reminder_selected;
+    let title = format!(" Reminders ({}/{}) ", selected + 1, entries.len());
+
+    frame.draw_top(stdout, theme, &title)?;
+
+    // The words line up, so that the texts after them start in one column
+    let word_w = entries
+        .iter()
+        .map(|entry| state.labels.word(entry.reminder.label).width() + 1)
+        .max()
+        .unwrap_or(0);
+
+    for i in 0..visible_entries {
+        let entry_idx = state.reminder_scroll + i;
         queue!(
             stdout,
-            SetForegroundColor(theme.overlay_text),
-            Print(scroll_hint),
+            MoveTo(x_off as u16, (y_off + 1 + i) as u16),
+            SetBackgroundColor(theme.overlay_bg),
+            SetForegroundColor(theme.overlay_border),
+            Print("│"),
+        )?;
+
+        let Some(entry) = entries.get(entry_idx) else {
+            queue!(
+                stdout,
+                Print(" ".repeat(inner)),
+                SetForegroundColor(theme.overlay_border),
+                Print("│"),
+            )?;
+            continue;
+        };
+        let is_selected = entry_idx == selected;
+        let (row_bg, row_fg) = if is_selected {
+            (theme.overlay_selected_bg, theme.overlay_selected_fg)
+        } else {
+            (theme.overlay_bg, theme.overlay_text)
+        };
+        let marker = if is_selected { " ▸ " } else { "   " };
+        let (label_fg, label_bg) = state.labels.colors(entry.reminder.label, theme);
+        let word = format!("{}:", state.labels.word(entry.reminder.label));
+        let word = crate::picker_overlay::truncate_end(&word, inner.saturating_sub(marker.width()));
+        let gap = (word_w + 1).saturating_sub(word.width());
+        let used = marker.width() + word.width();
+        let gap = gap.min(inner.saturating_sub(used));
+        let text = crate::picker_overlay::truncate_end(
+            &entry.reminder.text,
+            inner.saturating_sub(used + gap),
+        );
+        let padding = inner.saturating_sub(used + gap + text.width());
+
+        queue!(
+            stdout,
+            SetBackgroundColor(row_bg),
+            SetForegroundColor(row_fg),
+            Print(marker),
+            SetBackgroundColor(label_bg),
+            SetForegroundColor(label_fg),
+            Print(&word),
+            SetBackgroundColor(row_bg),
+            SetForegroundColor(row_fg),
+            Print(" ".repeat(gap)),
+            Print(&text),
+            Print(" ".repeat(padding)),
+            SetBackgroundColor(theme.overlay_bg),
+            SetForegroundColor(theme.overlay_border),
+            Print("│"),
         )?;
     }
-    queue!(
-        stdout,
-        SetForegroundColor(theme.overlay_border),
-        Print(format!("{}╯", "─".repeat(bot_dashes))),
-        SetAttribute(Attribute::Reset),
-    )?;
 
-    Ok(())
+    let navigate = state.keys.hint(
+        Context::Reminders,
+        &[(&[Action::ScrollDown, Action::ScrollUp], "navigate")],
+    );
+    let footer = format!("{navigate}· Enter jump · Esc close ");
+    let scroll_hint = scroll_hint(state.reminder_scroll, visible_entries, entries.len());
+    frame.draw_bottom(stdout, theme, &footer, scroll_hint)
 }
 
 fn render_link_picker_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
     let theme = &state.theme;
     let entries = &state.link_entries;
-    let width = state.cols as usize;
-    let viewport = state.viewport();
-
-    let box_w = (width * 2 / 3).max(30).min(width.saturating_sub(6));
-    let visible_entries = state.link_picker_visible_entries();
-    let box_h = visible_entries + 2;
-    let x_off = (width.saturating_sub(box_w)) / 2;
-    let y_off = (viewport.saturating_sub(box_h)) / 2 + 1;
+    let frame = ListFrame::new(state, entries.len());
+    let ListFrame {
+        x_off,
+        y_off,
+        box_w,
+        visible_entries,
+    } = frame;
 
     let scroll = state.link_scroll;
 
     let title = format!(" Links ({}/{}) ", state.link_selected + 1, entries.len());
-    let title_len = title.chars().count();
-    let top_dashes = box_w.saturating_sub(3 + title_len);
 
-    queue!(
-        stdout,
-        MoveTo(x_off as u16, y_off as u16),
-        SetBackgroundColor(theme.overlay_bg),
-        SetForegroundColor(theme.overlay_border),
-        Print("╭─"),
-        SetForegroundColor(theme.overlay_text),
-        Print(&title),
-        SetForegroundColor(theme.overlay_border),
-        Print(format!("{}╮", "─".repeat(top_dashes))),
-    )?;
+    frame.draw_top(stdout, theme, &title)?;
 
     for i in 0..visible_entries {
         let entry_idx = scroll + i;
@@ -4525,23 +4798,7 @@ fn render_link_picker_overlay(stdout: &mut impl Write, state: &ViewerState) -> i
         &[(&[Action::ScrollDown, Action::ScrollUp], "navigate")],
     );
     let footer = format!("{navigate}· Enter open · Esc close ");
-    let footer_len = footer.chars().count();
-    let bot_dashes = box_w.saturating_sub(3 + footer_len);
-
-    queue!(
-        stdout,
-        MoveTo(x_off as u16, (y_off + 1 + visible_entries) as u16),
-        SetBackgroundColor(theme.overlay_bg),
-        SetForegroundColor(theme.overlay_border),
-        Print("╰─"),
-        SetForegroundColor(theme.overlay_muted),
-        Print(&footer),
-        SetForegroundColor(theme.overlay_border),
-        Print(format!("{}╯", "─".repeat(bot_dashes))),
-        SetAttribute(Attribute::Reset),
-    )?;
-
-    Ok(())
+    frame.draw_bottom(stdout, theme, &footer, "")
 }
 
 fn render_fuzzy_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Result<()> {
@@ -4716,14 +4973,7 @@ fn render_fuzzy_overlay(stdout: &mut impl Write, state: &ViewerState) -> io::Res
     }
 
     // Scroll indicators
-    let has_above = scroll > 0;
-    let has_below = total > 0 && scroll + visible < total;
-    let scroll_hint = match (has_above, has_below) {
-        (true, true) => " ▲▼ ",
-        (true, false) => " ▲ ",
-        (false, true) => " ▼ ",
-        (false, false) => "",
-    };
+    let scroll_hint = scroll_hint(scroll, visible, total);
 
     let footer = " type to filter · ↑↓ select · Enter jump · Esc ";
     let footer_len = footer.chars().count() + scroll_hint.chars().count();
@@ -4796,6 +5046,7 @@ pub(crate) fn help_sections(keys: &KeyMap) -> Vec<HelpSection> {
                 key(Action::PrevMatch, "Previous search match"),
                 key(Action::Toc, "Table of contents"),
                 key(Action::Links, "Link picker (open URLs)"),
+                key(Action::Reminders, "Reminders (labels such as TODO:)"),
                 key(Action::FuzzyHeading, "Fuzzy heading jump"),
                 key(Action::FilePicker, "File picker"),
                 key(Action::Help, "This help screen"),
@@ -5269,6 +5520,7 @@ mod tests {
         ViewMode::Search,
         ViewMode::Toc,
         ViewMode::LinkPicker,
+        ViewMode::Reminders,
         ViewMode::FuzzyHeading,
         ViewMode::FilePicker,
         ViewMode::Help,
@@ -7283,7 +7535,337 @@ mod tests {
 
     const FRAME_DOC: &str = "# Title\n\n**bold** *it* ~~no~~ `code` [link](http://x) \u{1f469}\u{200d}\u{1f4bb}\n\n\
         > quote\n\n- [x] done\n\n| a | b |\n|---|---|\n| 1 | \u{65e5} |\n\n\
-        ```rust\nfn main() {}\n```\n\n## Next\n\n![alt](img.png)\n";
+        ```rust\nfn main() {}\n```\n\n## Next\n\nTODO: later\n\n![alt](img.png)\n";
+
+    // ── Reminders ─────────────────────────────────────────────────────────
+
+    const REMINDERS_DOC: &str = "TODO: first thing\nthat goes on\n\nplain\n\n\
+        - FIXME: in a list\n- next item\n\n\
+        > LATER: quoted\n\n\
+        a WONTFIX: one and TODO: two\n\n\
+        | a | b |\n|---|---|\n| FIXME: cell | other |\n\n\
+        `TODO: code`\n";
+
+    fn reminders(state: &ViewerState) -> Vec<(String, &str)> {
+        state
+            .reminder_entries
+            .iter()
+            .map(|entry| {
+                (
+                    state.labels.word(entry.reminder.label).to_string(),
+                    &*entry.reminder.text,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reminders_list_labels_with_the_text_after_them() {
+        let state = make_state(&[], REMINDERS_DOC, None);
+        let expected = [
+            ("TODO", "first thing that goes on"),
+            ("FIXME", "in a list"),
+            ("LATER", "quoted"),
+            ("WONTFIX", "one and"),
+            ("TODO", "two"),
+            ("FIXME", "cell"),
+        ];
+        let expected: Vec<(String, &str)> = expected
+            .iter()
+            .map(|(word, text)| (word.to_string(), *text))
+            .collect();
+        assert_eq!(reminders(&state), expected);
+
+        for entry in &state.reminder_entries {
+            let line = &state.wrapped[entry.line_idx];
+            let word = format!("{}:", state.labels.word(entry.reminder.label));
+            assert!(line.spans.iter().any(|span| span.text == word), "{entry:?}");
+        }
+    }
+
+    #[test]
+    fn reminders_survive_wrapping() {
+        let content = format!("{}\n\nTODO: {}", "filler ".repeat(40), "word ".repeat(40));
+        let mut state = make_state(&[], &content, None);
+        for cols in [80, 20, 12] {
+            state.cols = cols;
+            state.rebuild();
+            let entries = reminders(&state);
+            assert_eq!(entries.len(), 1, "{cols} columns");
+            assert_eq!(entries[0].0, "TODO");
+            assert!(entries[0].1.starts_with("word word"), "{entries:?}");
+            let line = &state.wrapped[state.reminder_entries[0].line_idx];
+            assert!(line.spans.iter().any(|span| span.style.label.is_some()));
+        }
+    }
+
+    #[test]
+    fn reminders_picker_jumps_to_the_label() {
+        let content = format!("TODO: top\n\n{}FIXME: bottom\n", "text\n\n".repeat(60));
+        let mut state = make_state(&[], &content, None);
+        key(&mut state, KeyCode::Char('r'));
+        assert_eq!(state.mode, ViewMode::Reminders);
+        assert_eq!(state.reminder_selected, 0);
+
+        key(&mut state, KeyCode::Down);
+        key(&mut state, KeyCode::Down);
+        assert_eq!(state.reminder_selected, 1);
+        let screen = screen_text(&mut state).join("\n");
+        assert!(screen.contains("Reminders (2/2)"), "{screen}");
+        assert!(screen.contains("▸ FIXME: bottom"), "{screen}");
+        assert!(screen.contains("TODO:  top"), "{screen}");
+
+        key(&mut state, KeyCode::Enter);
+        assert_eq!(state.mode, ViewMode::Normal);
+        assert_eq!(state.offset, state.max_offset());
+        let target = state.reminder_entries[1].line_idx;
+        assert!((state.offset..state.offset + state.viewport()).contains(&target));
+
+        // Opened again, the picker starts at the label on screen
+        key(&mut state, KeyCode::Char('r'));
+        assert_eq!(state.reminder_selected, 1);
+        key(&mut state, KeyCode::Char('r'));
+        assert_eq!(state.mode, ViewMode::Normal);
+    }
+
+    #[test]
+    fn reminders_picker_needs_labels() {
+        let mut state = make_state(&[], "todo: nothing here", None);
+        key(&mut state, KeyCode::Char('r'));
+        assert_eq!(state.mode, ViewMode::Normal);
+        assert!(state.toast.is_some());
+
+        // A reload can take the labels away while the picker is open
+        let mut state = make_state(&[], "TODO: a", None);
+        key(&mut state, KeyCode::Char('r'));
+        assert_eq!(state.mode, ViewMode::Reminders);
+        state.content = "done".to_string();
+        state.rebuild();
+        assert_eq!(state.mode, ViewMode::Normal);
+    }
+
+    #[test]
+    fn reminder_text_does_not_depend_on_the_width() {
+        let long = "some text that is long enough to wrap on a narrow terminal";
+        for (doc, expected) in [
+            (format!("- TODO: {long}\n- next"), long.to_string()),
+            (format!("- [ ] TODO: {long}\n- [ ] next"), long.to_string()),
+            (format!("- TODO: {long}\n  - nested"), long.to_string()),
+            (format!("> - TODO: {long}\n> - next"), long.to_string()),
+            (format!("> TODO: {long}\n\nnext"), long.to_string()),
+            (format!("# TODO: {long}\nnext"), long.to_string()),
+            (
+                format!("Term\n: TODO: {long}\n: next {long}"),
+                long.to_string(),
+            ),
+            (
+                format!("- TODO: {long}  \n  {long}\n- next"),
+                format!("{long} {long}"),
+            ),
+            // A blank line in a blockquote ends the paragraph as well
+            (format!("> TODO: {long}\n>\n> next"), long.to_string()),
+            // Display math has a blank line below it, but is in the paragraph
+            (
+                format!("TODO: a\n$$\nx\n$$\n{long}\n\nnext"),
+                format!("a x {long}"),
+            ),
+            (
+                format!("> TODO: a\n> $$x$$\n> {long}\n>\n> next"),
+                format!("a x {long}"),
+            ),
+            ("TODO: a $$x$$\n\nnext".to_string(), "a x".to_string()),
+            ("- TODO: a $$x$$\n- next".to_string(), "a x".to_string()),
+            ("- TODO: a $$x$$\n  > next".to_string(), "a x".to_string()),
+            // A block in a tight list item ends its text
+            (format!("- TODO: {long}\n  > next"), long.to_string()),
+            (format!("> - TODO: {long}\n>   > next"), long.to_string()),
+            (
+                format!("- TODO: {long}\n  ```\n  code\n  ```\n  next"),
+                long.to_string(),
+            ),
+            // Cells of a table wrap on their own
+            (
+                format!("| a | b |\n|---|---|\n| TODO: {long} | {long} |\n| c | d |"),
+                long.to_string(),
+            ),
+            (
+                format!("| a | b |\n|---|---|\n| {long} | TODO: {long} |\n| c | d |"),
+                long.to_string(),
+            ),
+            (format!("TODO: a<br>{long}\n\nnext"), format!("a {long}")),
+            // Wrapping breaks a word that is too long without a space
+            (format!("TODO: {}", "x".repeat(100)), "x".repeat(100)),
+        ] {
+            let mut state = make_state(&[], &doc, None);
+            for cols in [200, 80, 30, 14] {
+                state.cols = cols;
+                state.rebuild();
+                let expected = vec![("TODO".to_string(), &*expected)];
+                assert_eq!(reminders(&state), expected, "{doc:?} at {cols} columns");
+            }
+        }
+    }
+
+    #[test]
+    fn reminders_list_page_and_end_keys() {
+        let mut state = make_state(&[], &"TODO: item\n\n".repeat(60), None);
+        key(&mut state, KeyCode::Char('r'));
+        let page = state.reminders_visible_entries();
+        assert!(page < 59);
+        for (code, expected) in [
+            (KeyCode::PageDown, page),
+            (KeyCode::PageUp, 0),
+            (KeyCode::End, 59),
+            (KeyCode::PageDown, 59),
+            (KeyCode::PageUp, 59 - page),
+            (KeyCode::Home, 0),
+        ] {
+            key(&mut state, code);
+            assert_eq!(state.reminder_selected, expected, "{code:?}");
+            let shown = state.reminder_scroll..state.reminder_scroll + page;
+            assert!(shown.contains(&expected), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn repeated_labels_stay_apart_when_wrapped() {
+        let mut state = make_state(&[], "TODO: TODO: word", None);
+        // Narrower than the label, wrapping splits the label itself
+        for cols in [80, 8, 6, 5, 4] {
+            state.cols = cols;
+            state.rebuild();
+            let expected = [("TODO".to_string(), ""), ("TODO".to_string(), "word")];
+            assert_eq!(reminders(&state), expected, "{cols} columns");
+        }
+    }
+
+    #[test]
+    fn reminders_list_shows_where_it_has_more() {
+        let mut state = make_state(&[], &"TODO: item\n\n".repeat(60), None);
+        key(&mut state, KeyCode::Char('r'));
+        let screen = screen_text(&mut state).join("\n");
+        assert!(screen.contains(" ▼ "), "{screen}");
+        key(&mut state, KeyCode::End);
+        let screen = screen_text(&mut state).join("\n");
+        assert!(screen.contains(" ▲ "), "{screen}");
+    }
+
+    #[test]
+    fn reminders_are_not_available_in_slide_mode() {
+        let mut state = make_state(&[], "TODO: a", None);
+        state.slide_mode = true;
+        state.rebuild();
+        key(&mut state, KeyCode::Char('r'));
+        assert_eq!(state.mode, ViewMode::Normal);
+        assert!(state.toast.is_none());
+    }
+
+    #[test]
+    fn a_label_without_a_reminder_is_left_out() {
+        let state = make_state(&[], "TODO: a\n\nTODO: b", None);
+        let known = &state.doc_info.reminders[..1];
+        assert_eq!(collect_reminders(&state.wrapped, known).len(), 1);
+    }
+
+    #[test]
+    fn copied_lists_have_every_line_of_their_items() {
+        let state = make_state(&[], "- a<br>b\n  - c\n- d", None);
+        assert_eq!(state.list_text(1), "  • a\n    b\n      • c\n  • d");
+    }
+
+    #[test]
+    fn reminders_toast_says_why_the_list_is_empty() {
+        let toast = |state: &mut ViewerState| {
+            key(state, KeyCode::Char('r'));
+            assert_eq!(state.mode, ViewMode::Normal);
+            format!("{:?}", state.toast)
+        };
+        let mut state = make_state(&[], "plain", None);
+        assert!(toast(&mut state).contains("No labels"));
+
+        let mut state = make_state(&[], "TODO: a", None);
+        state.labels = LabelSet::none();
+        state.rebuild();
+        assert!(toast(&mut state).contains("turned off"));
+
+        let mut state = make_state(&[], "plain", None);
+        state.json_view = Some(crate::json::JsonViewState::new());
+        assert!(toast(&mut state).contains("JSON"));
+    }
+
+    #[test]
+    fn mouse_wheel_moves_through_the_reminders() {
+        let mut state = make_state(&[], "TODO: a\n\nTODO: b", None);
+        key(&mut state, KeyCode::Char('r'));
+        handle_event(&mut state, mouse(MouseEventKind::ScrollDown, 1, 2));
+        assert_eq!(state.reminder_selected, 1);
+        handle_event(&mut state, mouse(MouseEventKind::ScrollUp, 1, 2));
+        assert_eq!(state.reminder_selected, 0);
+    }
+
+    #[test]
+    fn reminder_text_goes_on_after_an_image() {
+        let state = make_state(&[], "TODO: see ![alt](i.png) end\n\nnext", None);
+        assert_eq!(reminders(&state), [("TODO".to_string(), "see alt end")]);
+
+        let state = make_state(&[], "- TODO: see ![alt](i.png)\n- ![b](i.png)", None);
+        assert_eq!(reminders(&state), [("TODO".to_string(), "see alt")]);
+    }
+
+    #[test]
+    fn open_reminders_follow_a_reload_and_a_resize() {
+        let mut state = make_state(&[], &"TODO: item\n\n".repeat(60), None);
+        key(&mut state, KeyCode::Char('r'));
+        key(&mut state, KeyCode::End);
+
+        // The selected entry stays on screen in a lower terminal
+        handle_event(&mut state, Event::Resize(80, 12));
+        let screen = screen_text(&mut state).join("\n");
+        assert!(screen.contains("▸ TODO: item"), "{screen}");
+
+        state.content = "TODO: a\n\nTODO: b\n\nTODO: c\n".to_string();
+        state.rebuild();
+        assert_eq!((state.reminder_selected, state.reminder_scroll), (2, 0));
+        let screen = screen_text(&mut state).join("\n");
+        assert!(screen.contains("Reminders (3/3)"), "{screen}");
+        assert!(screen.contains("▸ TODO: c"), "{screen}");
+    }
+
+    #[test]
+    fn reminders_overlay_keeps_its_borders_when_narrow() {
+        let escapes = regex::Regex::new("\x1b\\[[0-9;?]*[A-Za-z]").unwrap();
+        let moves = regex::Regex::new("\x1b\\[[0-9]+;[0-9]+H").unwrap();
+        for cols in [80, 44, 30, 20] {
+            let mut state = make_state(&[], "TODO: some long text to cut off", None);
+            state.cols = cols;
+            state.rebuild();
+            key(&mut state, KeyCode::Char('r'));
+
+            let mut out = Vec::new();
+            render_reminders_overlay(&mut out, &state).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            let widths: Vec<usize> = moves
+                .split(&out)
+                .skip(1)
+                .map(|row| escapes.replace_all(row, "").width())
+                .collect();
+            assert_eq!(widths.len(), 3);
+            assert!(widths.iter().all(|w| *w == widths[0]), "{cols}: {widths:?}");
+        }
+    }
+
+    #[test]
+    fn reminders_key_can_be_changed() {
+        let mut state = make_state(&[], "TODO: a", None);
+        let table: toml::Table = "reminders = \"x\"".parse().unwrap();
+        state.keys = KeyMap::from_config(&table).0;
+        key(&mut state, KeyCode::Char('r'));
+        assert_eq!(state.mode, ViewMode::Normal);
+        key(&mut state, KeyCode::Char('x'));
+        assert_eq!(state.mode, ViewMode::Reminders);
+        key(&mut state, KeyCode::Char('x'));
+        assert_eq!(state.mode, ViewMode::Normal);
+    }
 
     fn frame(state: &mut ViewerState) -> Vec<u8> {
         let mut frame = Vec::new();
@@ -7336,6 +7918,7 @@ mod tests {
                     ViewMode::Search => Some('/'),
                     ViewMode::Toc => Some('o'),
                     ViewMode::LinkPicker => Some('f'),
+                    ViewMode::Reminders => Some('r'),
                     ViewMode::FuzzyHeading => Some(':'),
                     ViewMode::FilePicker => Some('p'),
                     ViewMode::Help => Some('?'),

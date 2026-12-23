@@ -16,6 +16,7 @@ A terminal-based Markdown viewer written in Rust. Renders Markdown files with sy
 - **Syntax highlighting** — Code blocks highlighted via syntect (base16-ocean.dark / InspiredGitHub themes)
 - **Rich formatting** — Headings, bold, italic, strikethrough, `==highlight==`, lists, definition lists (`: definition` below a term), blockquotes, tables, interactive checkboxes
 - **Labels** — `TODO:`, `FIXME:`, `LATER:` and `WONTFIX:` stand out with a background color; add your own words in the config file
+- **Reminders** — Press `r` to list the labels of a document with the text after them, and jump to one
 - **Inline images** — Renders images in the terminal via Kitty, iTerm2, or Unicode half-block fallback
 - **Clickable links** — OSC 8 hyperlinks in supporting terminals
 - **In-document search** — `/` to search with regex support, `n`/`N` to jump between matches
@@ -111,6 +112,7 @@ These are the default keys. Most can be changed in the [config file](#key-bindin
 | `p` | File picker |
 | `:` | Fuzzy heading search |
 | `f` | Link picker (open URLs / follow local links) |
+| `r` | Reminders (list labels such as `TODO:` and jump to one) |
 | `t` | Toggle dark/light theme |
 | `l` | Toggle line numbers in code blocks |
 | Drag | Select text; copies to clipboard on release (`Esc` clears the highlight) |
@@ -151,6 +153,8 @@ The directory is scanned in the background. Hidden directories (except `.github`
 | `<` / `>` | Scroll wide tables and diagrams sideways |
 | `g` / `Home` | First slide |
 | `G` / `End` | Last slide |
+
+The lists of a document (contents, links, reminders) are not available in slide mode.
 
 ## Configuration
 
@@ -194,7 +198,7 @@ prev_match = "K"
 |-------|---------|
 | Movement | `scroll_down`, `scroll_up`, `scroll_left`, `scroll_right`, `half_page_down`, `half_page_up`, `page_down`, `page_up`, `top`, `bottom`, `prev_heading`, `next_heading` |
 | Files | `next_file`, `prev_file`, `back`, `file_picker` |
-| Search and lists | `search`, `next_match`, `prev_match`, `toc`, `links`, `fuzzy_heading` |
+| Search and lists | `search`, `next_match`, `prev_match`, `toc`, `links`, `reminders`, `fuzzy_heading` |
 | Other | `help`, `copy_document`, `copy_code`, `toggle_theme`, `toggle_line_numbers`, `toggle_mouse`, `redraw`, `quit` |
 | Slide mode | `next_slide`, `prev_slide`; `scroll_down`, `scroll_up` and the page actions also change slides |
 | JSON | `json_toggle`, `json_expand`, `json_collapse`, `json_expand_all`, `json_collapse_all`, `json_graph` |
@@ -218,6 +222,7 @@ LATER = false       # no longer a label
 - A word can have letters, digits, `-` and `_`.
 - Code, URLs and the alternative text of images have no labels.
 - `labels = false` in place of the table, or `--no-labels`, turns labels off.
+- `r` lists the labels of the document. `Enter` jumps to the selected one.
 
 Invalid entries are reported on stderr and ignored.
 

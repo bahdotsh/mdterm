@@ -20,9 +20,9 @@ pub struct Style {
     /// non-visual `link_url`) because `word_wrap` clones the style onto every
     /// segment it produces, so the flag survives wrapping for free.
     pub decoration: bool,
-    /// The label, such as `TODO:`, this text is part of, as its index in the
-    /// `LabelSet` the document was rendered with.
-    pub label: Option<u8>,
+    /// The label, such as `TODO:`, this text is part of, as its index in
+    /// `DocumentInfo::reminders`.
+    pub label: Option<usize>,
 }
 
 impl Style {
@@ -199,9 +199,23 @@ pub struct CodeBlockContent {
     pub content: String,
 }
 
+/// A label in the document, such as `TODO:`, and the text after it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reminder {
+    /// Index of the label in the `LabelSet` the document was rendered with.
+    pub label: u8,
+    /// The text up to the next label or the end of the paragraph, list item,
+    /// definition or table cell.
+    pub text: String,
+}
+
 /// Metadata returned alongside rendered lines
+#[derive(Default)]
 pub struct DocumentInfo {
     pub code_blocks: Vec<CodeBlockContent>,
+    /// The labels in the order of the source. Their spans refer to them with
+    /// `Style::label`.
+    pub reminders: Vec<Reminder>,
 }
 
 /// What to do with tables and diagrams that are wider than the display.

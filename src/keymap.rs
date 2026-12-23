@@ -18,6 +18,7 @@ pub enum Context {
     Help,
     Toc,
     Links,
+    Reminders,
     /// Keys are typed into an input field.
     Text,
 }
@@ -53,6 +54,7 @@ pub enum Action {
     PrevMatch,
     Toc,
     Links,
+    Reminders,
     FuzzyHeading,
     FilePicker,
     Help,
@@ -153,6 +155,7 @@ static BINDINGS: &[Binding] = {
         bind(PrevMatch, "prev_match", General, &[ch('N')], ch('N')),
         bind(Toc, "toc", General, &[ch('o')], ch('o')),
         bind(Links, "links", General, &[ch('f')], ch('f')),
+        bind(Reminders, "reminders", General, &[ch('r')], ch('r')),
         bind(FuzzyHeading, "fuzzy_heading", General, &[ch(':')], ch(':')),
         bind(FilePicker, "file_picker", General, &[ch('p')], ch('p')),
         bind(Help, "help", General, &[ch('?'), ch('h'), ch('H'), key(KeyCode::F(1))], key(KeyCode::F(1))),
@@ -189,6 +192,9 @@ fn is_active(binding: &Binding, ctx: Context) -> bool {
         Context::Help => is_movement || everywhere || binding.action == Quit,
         Context::Toc => is_movement || everywhere || matches!(binding.action, Quit | Toc),
         Context::Links => is_movement || everywhere,
+        Context::Reminders => {
+            is_movement || everywhere || matches!(binding.action, Quit | Reminders)
+        }
         Context::Text => everywhere,
     }
 }
@@ -437,7 +443,7 @@ impl KeyMap {
         let raw = Some((code, mods));
         let fixed = match ctx {
             Context::Text => key.is_text_input(),
-            Context::Toc | Context::Links => key.code == KeyCode::Enter,
+            Context::Toc | Context::Links | Context::Reminders => key.code == KeyCode::Enter,
             _ => false,
         };
         if fixed || key.code == KeyCode::Esc {
@@ -534,13 +540,14 @@ mod tests {
 
     const NONE: KeyModifiers = KeyModifiers::NONE;
     const CTRL: KeyModifiers = KeyModifiers::CONTROL;
-    const CONTEXTS: [Context; 7] = [
+    const CONTEXTS: [Context; 8] = [
         Context::Normal,
         Context::Json,
         Context::Slides,
         Context::Help,
         Context::Toc,
         Context::Links,
+        Context::Reminders,
         Context::Text,
     ];
 
