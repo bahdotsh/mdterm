@@ -1,5 +1,7 @@
 use crossterm::style::Color;
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, Event, HeadingLevel, MetadataBlockKind, Options, Parser, Tag, TagEnd,
+};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, Style as SynStyle, ThemeSet};
 use syntect::parsing::SyntaxSet;
@@ -181,8 +183,14 @@ impl<'a> Renderer<'a> {
         style
     }
 
-    fn render_metadata(&mut self) {
+    /// Renders a frontmatter block, one source line per output line.
+    ///
+    /// This only styles: apart from the `- ` of a YAML list element becoming a
+    /// bullet, every emitted line reads exactly like its source, so a
+    /// misjudged key costs a color and never corrupts a value.
+    fn render_metadata(&mut self, kind: MetadataBlockKind) {
         let content = std::mem::take(&mut self.metadata_content);
+        // Frontmatter is key/value data like JSON, so it shares those colors
         let key_style = Style {
             fg: Some(self.theme.json_key),
             bold: true,
@@ -192,8 +200,12 @@ impl<'a> Renderer<'a> {
             fg: Some(self.theme.json_string),
             ..Default::default()
         };
-        let colon_style = Style {
+        let separator_style = Style {
             fg: Some(self.theme.overlay_muted),
+            ..Default::default()
+        };
+        let bullet_style = Style {
+            fg: Some(self.theme.bullet),
             ..Default::default()
         };
 
@@ -203,38 +215,37 @@ impl<'a> Renderer<'a> {
                 continue;
             }
 
-            // keep the source indentation, a list element ("- item") gets a
-            // bullet, and what follows it may still be a `key: value` pair
             let indent = &raw[..raw.len() - body.len()];
-            let rest = match body.strip_prefix("- ") {
-                Some(item) => {
-                    self.push_span(
-                        &format!("{}• ", indent),
-                        Style {
-                            fg: Some(self.theme.bullet),
-                            ..Default::default()
-                        },
-                    );
-                    item
+            if !indent.is_empty() {
+                self.push_span(indent, value_style.clone());
+            }
+
+            let entry = match kind {
+                MetadataBlockKind::YamlStyle => {
+                    // What follows a list marker may still be a `key: value` pair
+                    let (rest, top_level) = match body.strip_prefix("- ") {
+                        Some(item) => {
+                            let rest = item.trim_start();
+                            let padding = &item[..item.len() - rest.len()];
+                            self.push_span(&format!("• {}", padding), bullet_style.clone());
+                            (rest, false)
+                        }
+                        None => (body, indent.is_empty()),
+                    };
+                    split_yaml_entry(rest, top_level).ok_or(rest)
                 }
-                None => {
-                    self.push_span(indent, value_style.clone());
-                    body
-                }
+                MetadataBlockKind::PlusesStyle => split_toml_entry(body).ok_or(body),
             };
 
-            // a key containing a space means the colon belongs to a value
-            // (a wrapped scalar, a quoted string), not to a new entry
-            match rest.split_once(':') {
-                Some((key, value)) if !key.is_empty() && !key.contains(' ') => {
+            match entry {
+                Ok((key, separator, value)) => {
                     self.push_span(key, key_style.clone());
-                    self.push_span(":", colon_style.clone());
-                    let value = value.trim();
+                    self.push_span(separator, separator_style.clone());
                     if !value.is_empty() {
-                        self.push_span(&format!(" {}", value), value_style.clone());
+                        self.push_span(value, value_style.clone());
                     }
                 }
-                _ => self.push_span(rest, value_style.clone()),
+                Err(text) => self.push_span(text, value_style.clone()),
             }
 
             self.flush_line();
@@ -988,9 +999,9 @@ impl<'a> Renderer<'a> {
                 self.in_metadata = true;
                 self.metadata_content.clear();
             }
-            Event::End(TagEnd::MetadataBlock(_)) => {
+            Event::End(TagEnd::MetadataBlock(kind)) => {
                 self.in_metadata = false;
-                self.render_metadata();
+                self.render_metadata(kind);
             }
 
             // Image handling
@@ -1382,6 +1393,72 @@ fn syntect_to_style(syn: SynStyle) -> Style {
     }
 }
 
+/// Byte length of the quoted string `text` starts with, quotes included.
+/// `None` when it does not start with a quote or the quote never closes.
+fn quoted_len(text: &str) -> Option<usize> {
+    let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let mut escaped = false;
+    for (i, c) in text.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote == '"' {
+            escaped = true;
+        } else if c == quote {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+/// Splits a YAML `key: value` line into key, separator and value, which
+/// concatenate back to `text`. The value keeps its leading whitespace.
+///
+/// As in YAML, a colon only separates when whitespace or the end of the line
+/// follows it, so `https://…` and `12:30` stay whole. An unquoted key with
+/// spaces is only accepted at the `top_level`: anywhere deeper the line may be
+/// the continuation of a wrapped value.
+fn split_yaml_entry(text: &str, top_level: bool) -> Option<(&str, &str, &str)> {
+    let separates = |i: usize| {
+        text[i..]
+            .strip_prefix(':')
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+    };
+
+    let colon = if text.starts_with(['"', '\'']) {
+        quoted_len(text).filter(|&i| separates(i))?
+    } else if text.starts_with(['#', '{', '[']) {
+        // Comments and flow collections
+        return None;
+    } else {
+        let colon = text
+            .match_indices(':')
+            .map(|(i, _)| i)
+            .find(|&i| separates(i))?;
+        if colon == 0 || (!top_level && text[..colon].contains(' ')) {
+            return None;
+        }
+        colon
+    };
+
+    Some((&text[..colon], &text[colon..=colon], &text[colon + 1..]))
+}
+
+/// Splits a TOML `key = value` line into key, separator and value, which
+/// concatenate back to `text`. The separator carries the whitespace before the
+/// `=`, the value the whitespace after it.
+fn split_toml_entry(text: &str) -> Option<(&str, &str, &str)> {
+    let key_len = quoted_len(text).unwrap_or_else(|| {
+        text.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .unwrap_or(text.len())
+    });
+    if key_len == 0 {
+        return None;
+    }
+    let (key, rest) = text.split_at(key_len);
+    let value = rest.trim_start().strip_prefix('=')?;
+    Some((key, &rest[..rest.len() - value.len()], value))
+}
+
 /// Convert basic LaTeX math to Unicode approximation
 pub fn render_math(latex: &str) -> String {
     let mut s = latex.to_string();
@@ -1711,6 +1788,141 @@ mod tests {
         let input = "---\ntitle: Doc\n---\n\nBody";
         let (lines, _) = render_test(input);
         assert!(!lines.iter().any(|l| matches!(l.meta, LineMeta::SlideBreak)));
+    }
+
+    #[test]
+    fn yaml_frontmatter_text_matches_source() {
+        let source = [
+            "url: https://example.com/a",
+            "time: 12:30",
+            "url:https://example.com",
+            "aligned:   value",
+            "\"my key\": v",
+            "my key: v",
+            "# note: comment",
+            "desc: |",
+            "  see http://a.b/c",
+            "  note:this",
+            "empty:",
+        ];
+        let input = format!("---\n{}\n---\n\nBody", source.join("\n"));
+        let (lines, _) = render_test(&input);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(texts[..source.len()], source);
+        assert!(
+            lines[..source.len()]
+                .iter()
+                .all(|l| l.spans.iter().all(|s| !s.text.is_empty()))
+        );
+    }
+
+    #[test]
+    fn yaml_frontmatter_list_items_keep_their_colons() {
+        let input = "---\n- https://example.com/a\n- 12:30\n- foo:bar\n-   name: x\n---\n\nBody";
+        let (lines, _) = render_test(input);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(
+            texts[..4],
+            [
+                "• https://example.com/a",
+                "• 12:30",
+                "• foo:bar",
+                "•   name: x"
+            ]
+        );
+    }
+
+    #[test]
+    fn toml_frontmatter_styles_keys_and_keeps_text() {
+        let source = [
+            "title = \"Doc\"",
+            "url=\"https://example.com\"",
+            "[extra]",
+            "tags = [",
+            "  \"a = b\",",
+            "]",
+        ];
+        let input = format!("+++\n{}\n+++\n\nBody", source.join("\n"));
+        let (lines, _) = render_test(&input);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(texts[..source.len()], source);
+
+        let key_color = Some(Theme::dark().json_key);
+        assert_eq!(lines[0].spans[0].text, "title");
+        assert_eq!(lines[0].spans[0].style.fg, key_color);
+        assert_eq!(lines[1].spans[0].text, "url");
+        assert_eq!(lines[1].spans[0].style.fg, key_color);
+    }
+
+    #[test]
+    fn split_yaml_entry_only_splits_on_mapping_colons() {
+        assert_eq!(split_yaml_entry("a: b: c", true), Some(("a", ":", " b: c")));
+        assert_eq!(split_yaml_entry("a:", false), Some(("a", ":", "")));
+        assert_eq!(
+            split_yaml_entry("ns:key: v", false),
+            Some(("ns:key", ":", " v"))
+        );
+        assert_eq!(
+            split_yaml_entry("\"a: \\\"b\": c", false),
+            Some(("\"a: \\\"b\"", ":", " c"))
+        );
+        assert_eq!(
+            split_yaml_entry("my key: v", true),
+            Some(("my key", ":", " v"))
+        );
+        for text in [
+            "https://x.io",
+            "12:30",
+            "\"a: b\"",
+            "\"a: b",
+            ": v",
+            "{a: 1}",
+            "# a: b",
+        ] {
+            assert_eq!(split_yaml_entry(text, true), None, "{text}");
+        }
+        assert_eq!(split_yaml_entry("wrapped text: more", false), None);
+    }
+
+    #[test]
+    fn split_toml_entry_accepts_bare_and_quoted_keys() {
+        assert_eq!(split_toml_entry("a.b = 1"), Some(("a.b", " =", " 1")));
+        assert_eq!(
+            split_toml_entry("\"a = b\"=1"),
+            Some(("\"a = b\"", "=", "1"))
+        );
+        for text in ["[table]", "\"a = b\",", "# a = b", "= 1", "plain"] {
+            assert_eq!(split_toml_entry(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn frontmatter_accepts_crlf_line_endings() {
+        let (lines, _) = render_test("---\r\ntitle: Doc\r\n---\r\n\r\nBody");
+        assert_eq!(line_text(&lines[0]), "title: Doc");
+    }
+
+    #[test]
+    fn empty_or_unclosed_frontmatter_is_a_rule() {
+        for input in ["---\n---\n\nBody", "---\ntitle: x\n\nnever closed"] {
+            let (lines, _) = render_test(input);
+            assert!(matches!(lines[0].meta, LineMeta::SlideBreak), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn leading_rule_without_blank_line_is_frontmatter() {
+        // A deck that opens with `---` needs a blank line after it
+        let (lines, _) = render_test("---\n# One\n---\n\n# Two");
+        assert_eq!(line_text(&lines[0]), "# One");
+
+        let (lines, _) = render_test("---\n\n# One\n\n---\n\n# Two");
+        let breaks = lines
+            .iter()
+            .filter(|l| matches!(l.meta, LineMeta::SlideBreak))
+            .count();
+        assert_eq!(breaks, 2);
+        assert!(lines.iter().any(|l| line_text(l) == "One"));
     }
 
     // ── Headings ────────────────────────────────────────────────────────────
