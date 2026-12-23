@@ -35,6 +35,8 @@ pub enum Action {
     PrevSlide,
     ScrollDown,
     ScrollUp,
+    ScrollLeft,
+    ScrollRight,
     HalfPageDown,
     HalfPageUp,
     PageDown,
@@ -133,6 +135,8 @@ static BINDINGS: &[Binding] = {
         bind(PrevSlide, "prev_slide", Slides, &[key(KeyCode::Left), ch('h')], key(KeyCode::Left)),
         bind(ScrollDown, "scroll_down", General, &[ch('j'), key(KeyCode::Down)], key(KeyCode::Down)),
         bind(ScrollUp, "scroll_up", General, &[ch('k'), key(KeyCode::Up)], key(KeyCode::Up)),
+        bind(ScrollLeft, "scroll_left", General, &[key(KeyCode::Left), ch('<')], ch('<')),
+        bind(ScrollRight, "scroll_right", General, &[key(KeyCode::Right), ch('>')], ch('>')),
         bind(HalfPageDown, "half_page_down", General, &[ch('d'), ctrl('d')], ch('d')),
         bind(HalfPageUp, "half_page_up", General, &[ch('u'), ctrl('u')], ch('u')),
         bind(PageDown, "page_down", General, &[ch(' '), key(KeyCode::PageDown)], key(KeyCode::PageDown)),
@@ -177,7 +181,10 @@ fn is_active(binding: &Binding, ctx: Context) -> bool {
             binding.group == Group::Slides
                 || is_movement
                 || everywhere
-                || matches!(binding.action, ToggleTheme | FilePicker | Quit)
+                || matches!(
+                    binding.action,
+                    ScrollLeft | ScrollRight | ToggleTheme | FilePicker | Quit
+                )
         }
         Context::Help => is_movement || everywhere || binding.action == Quit,
         Context::Toc => is_movement || everywhere || matches!(binding.action, Quit | Toc),
@@ -702,6 +709,19 @@ mod tests {
         assert_eq!(press(&map, Context::Json, 'i'), Some(KeyCode::Char('i')));
         assert_eq!(press(&map, Context::Normal, 'i'), Some(KeyCode::Char('l')));
         assert_eq!(press(&map, Context::Slides, 'l'), Some(KeyCode::Char('l')));
+    }
+
+    #[test]
+    fn arrows_scroll_sideways_unless_they_change_slides() {
+        let right = |map: &KeyMap, ctx| map.translate(ctx, KeyCode::Right, NONE).unwrap().0;
+        let default = KeyMap::default();
+        assert_eq!(
+            default.labels(Context::Slides, &[Action::ScrollRight]),
+            [">"]
+        );
+        assert_eq!(right(&default, Context::Slides), KeyCode::Right);
+        let map = map("next_slide = \"x\"");
+        assert_eq!(right(&map, Context::Slides), KeyCode::Char('>'));
     }
 
     #[test]

@@ -68,7 +68,8 @@ pub enum LineMeta {
         /// A row of a rendered diagram rather than of a code block. A diagram
         /// is 2D art on a fixed grid: word-wrapping a row moves its overflow
         /// onto a row of its own, where it reads as a second broken diagram
-        /// instead of a continuation, so an over-wide row is clipped instead.
+        /// instead of a continuation, so an over-wide row scrolls in the viewer
+        /// and is clipped elsewhere.
         diagram: bool,
     },
     ListItem {
@@ -81,6 +82,8 @@ pub enum LineMeta {
         bracket_offset: usize,
     },
     SlideBreak,
+    /// A row or rule of a table.
+    Table,
     #[allow(dead_code)]
     Image {
         url: String,
@@ -122,12 +125,34 @@ impl Line {
             .sum()
     }
 
+    /// True for rows laid out on a grid, which only make sense unwrapped.
+    pub fn is_grid(&self) -> bool {
+        matches!(
+            self.meta,
+            LineMeta::Table | LineMeta::CodeContent { diagram: true, .. }
+        )
+    }
+
     /// Total number of characters across all spans.
     ///
     /// This is a character count, not a display width: wide characters (CJK,
     /// emoji) count once here but occupy two columns on screen.
     pub fn char_len(&self) -> usize {
         self.spans.iter().map(|s| s.text.chars().count()).sum()
+    }
+
+    /// The display column where the character at `offset` starts.
+    pub fn col_at_char(&self, offset: usize) -> usize {
+        let mut left = offset;
+        let mut col = 0;
+        for span in &self.spans {
+            if let Some((i, _)) = span.text.char_indices().nth(left) {
+                return col + UnicodeWidthStr::width(&span.text[..i]);
+            }
+            left -= span.text.chars().count();
+            col += UnicodeWidthStr::width(span.text.as_str());
+        }
+        col
     }
 
     /// Maps a display column to a character offset in the line's concatenated text.
@@ -176,16 +201,36 @@ pub struct DocumentInfo {
     pub code_blocks: Vec<CodeBlockContent>,
 }
 
+/// What to do with tables and diagrams that are wider than the display.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Overflow {
+    /// Squeeze or clip them, for output that can't be scrolled.
+    Fit,
+    /// Keep them wide, for the viewer to scroll sideways.
+    Scroll,
+}
+
 pub fn wrap_lines(lines: &[Line], width: usize) -> Vec<Line> {
+    wrap_lines_with(lines, width, Overflow::Fit)
+}
+
+pub fn wrap_lines_with(lines: &[Line], width: usize, overflow: Overflow) -> Vec<Line> {
     if width == 0 {
         return lines.to_vec();
     }
     let mut result = Vec::new();
     for line in lines {
-        if line.spans.is_empty() || line.display_width() <= width {
+        if line.spans.is_empty()
+            || line.display_width() <= width
+            || (overflow == Overflow::Scroll && line.is_grid())
+        {
             result.push(line.clone());
         } else if matches!(line.meta, LineMeta::CodeContent { diagram: true, .. }) {
-            result.push(clip_line(line, width));
+            result.push(Line {
+                spans: slice_columns(&line.spans, 0, width),
+                meta: line.meta.clone(),
+                ..Default::default()
+            });
         } else if line
             .spans
             .first()
@@ -238,47 +283,61 @@ pub fn wrap_lines(lines: &[Line], width: usize) -> Vec<Line> {
     result
 }
 
-/// Cut `line` down to `width` display columns, dropping the overflow.
+/// The part of `spans` in the display columns from `start` up to `start + width`.
 ///
-/// Used for rows that are laid out on a fixed grid rather than written as
-/// prose. Wrapping such a row would reflow it into a shape that no longer
-/// lines up with the rows above and below it, and the viewer paints a line in
-/// full whatever its width, so leaving it long would run it past the border
-/// and shift every row after it.
-fn clip_line(line: &Line, width: usize) -> Line {
-    let mut spans: Vec<StyledSpan> = Vec::new();
+/// A wide character cut by either edge leaves spaces, so that the rest stays in
+/// its column.
+pub fn slice_columns(spans: &[StyledSpan], start: usize, width: usize) -> Vec<StyledSpan> {
+    let end = start + width;
+    let mut out = Vec::new();
     let mut col = 0;
-    for span in &line.spans {
-        let span_width = UnicodeWidthStr::width(span.text.as_str());
-        if col + span_width <= width {
-            col += span_width;
-            spans.push(span.clone());
+    for span in spans {
+        let span_start = col;
+        col += UnicodeWidthStr::width(span.text.as_str());
+        if span_start >= start && col <= end {
+            out.push(span.clone());
             continue;
         }
-        // The span that straddles the edge is cut at a character boundary and
-        // everything past it is dropped.
-        let mut text = String::new();
-        for ch in span.text.chars() {
-            let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if col + ch_width > width {
-                break;
+        if col <= start || span_start >= end {
+            continue;
+        }
+
+        // Characters with the columns they take. Those without a cell of their
+        // own belong to the one before. Widths are measured on the text so far,
+        // as a joined emoji is not as wide as its characters added up.
+        let mut cells: Vec<(usize, usize, &str)> = Vec::new();
+        let mut from = 0;
+        let mut cell_start = span_start;
+        let mut cell_end = span_start;
+        for (i, ch) in span.text.char_indices() {
+            let next = i + ch.len_utf8();
+            let char_end = span_start + UnicodeWidthStr::width(&span.text[..next]);
+            let starts_cell =
+                UnicodeWidthChar::width(ch).unwrap_or(0) > 0 && char_end > cell_end && i > from;
+            if starts_cell {
+                cells.push((cell_start, cell_end, &span.text[from..i]));
+                from = i;
+                cell_start = cell_end;
             }
-            col += ch_width;
-            text.push(ch);
+            cell_end = char_end;
         }
-        if !text.is_empty() {
-            spans.push(StyledSpan {
-                text,
-                style: span.style.clone(),
-            });
+        cells.push((cell_start, cell_end, &span.text[from..]));
+
+        let mut text = String::new();
+        for (cell_start, cell_end, cell) in cells {
+            if cell_start >= start && cell_end <= end {
+                text.push_str(cell);
+            } else {
+                let visible = cell_end.min(end).saturating_sub(cell_start.max(start));
+                text.push_str(&" ".repeat(visible));
+            }
         }
-        break;
+        out.push(StyledSpan {
+            text,
+            style: span.style.clone(),
+        });
     }
-    Line {
-        spans,
-        meta: line.meta.clone(),
-        ..Default::default()
-    }
+    out
 }
 
 /// Word-wrap `line`, keeping continuation lines aligned with the text after the
@@ -661,6 +720,66 @@ mod tests {
         let wrapped = wrap_lines(&[line], 40);
         assert_eq!(wrapped.len(), 1);
         assert_eq!(line_text(&wrapped[0]), "┌──────┐");
+    }
+
+    #[test]
+    fn grid_rows_stay_wide_when_they_can_scroll() {
+        for meta in [
+            LineMeta::Table,
+            LineMeta::CodeContent {
+                block_id: 1,
+                diagram: true,
+            },
+        ] {
+            let mut line = plain_line("│ a cell │ and another │");
+            line.meta = meta;
+            let wrapped = wrap_lines_with(&[line, plain_line("aaa bbb")], 5, Overflow::Scroll);
+            let text: Vec<String> = wrapped.iter().map(line_text).collect();
+            assert_eq!(text, ["│ a cell │ and another │", "aaa", "bbb"]);
+        }
+    }
+
+    #[test]
+    fn slice_columns_keeps_every_column_in_place() {
+        // Wide characters, a combining mark, a joined emoji and a flag
+        let spans = [
+            "ab",
+            "",
+            "日本",
+            "e\u{301}x",
+            "\u{1f469}\u{200d}\u{1f4bb}y",
+            "\u{1f1e9}\u{1f1ea}",
+        ]
+        .map(|text| StyledSpan {
+            text: text.to_string(),
+            style: Style::default(),
+        });
+        let slice = |start, width| -> String {
+            slice_columns(&spans, start, width)
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect()
+        };
+        assert_eq!(slice(1, 3), "b日");
+        assert_eq!(slice(3, 4), " 本e\u{301}");
+        assert_eq!(slice(0, 3), "ab ");
+        assert_eq!(slice(7, 3), "x\u{1f469}\u{200d}\u{1f4bb}");
+        assert_eq!(slice(20, 5), "");
+
+        let total: usize = spans
+            .iter()
+            .map(|s| UnicodeWidthStr::width(s.text.as_str()))
+            .sum();
+        for start in 0..total {
+            for width in 0..=total - start {
+                let text = slice(start, width);
+                assert_eq!(
+                    UnicodeWidthStr::width(text.as_str()),
+                    width,
+                    "{start} {width} {text:?}"
+                );
+            }
+        }
     }
 
     #[test]
