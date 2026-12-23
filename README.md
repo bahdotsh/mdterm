@@ -27,6 +27,7 @@ A terminal-based Markdown viewer written in Rust. Renders Markdown files with sy
 - **Click-to-copy** — Click any heading section, list, or code block to copy it; `Y` copies full document, `c` copies nearest code block
 - **Mermaid diagrams** — Visual rendering of flowcharts/graphs in the terminal with box-drawing characters
 - **Math rendering** — LaTeX to Unicode: `$\alpha + \beta$` renders as `α + β`
+- **Frontmatter** — YAML (`---`) and TOML (`+++`) blocks at the top of a file render as colored keys and values. A file whose first line is a `---` rule or slide separator needs a blank line after it, or the text up to the next `---` is read as frontmatter
 - **Slide mode** — `--slides` treats `---` as slide separators for terminal presentations
 - **Auto-reload** — Automatically detects file changes and reloads (via inotify/FSEvents/kqueue)
 - **Stdin support** — Pipe markdown from any command: `curl ... | mdterm`
