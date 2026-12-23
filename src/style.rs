@@ -1,5 +1,5 @@
 use crossterm::style::Color;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const BLOCKQUOTE_PREFIX: &str = "  ┃ ";
 pub const BLOCKQUOTE_PREFIX_TRIMMED: &str = "  ┃";
@@ -14,6 +14,28 @@ pub struct Style {
     pub strikethrough: bool,
     pub dim: bool,
     pub link_url: Option<String>,
+    /// Visual scaffolding rather than document content — code-block borders,
+    /// padding, line numbers, blockquote bars, table rules. Stripped from copied
+    /// text so a paste yields clean source. Lives on `Style` (next to the equally
+    /// non-visual `link_url`) because `word_wrap` clones the style onto every
+    /// segment it produces, so the flag survives wrapping for free.
+    pub decoration: bool,
+}
+
+impl Style {
+    /// Base style for frame spans — anything drawn as scaffolding around
+    /// content rather than as content itself.
+    ///
+    /// Build on it with struct update syntax so every frame span opts into
+    /// `decoration` by construction rather than by remembering the field:
+    /// `Style { fg: Some(border), ..Style::frame() }`. Forgetting it leaks
+    /// box-drawing characters into the user's clipboard, which is silent.
+    pub fn frame() -> Self {
+        Style {
+            decoration: true,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -32,6 +54,11 @@ pub enum LineMeta {
     },
     CodeContent {
         block_id: usize,
+        /// A row of a rendered diagram rather than of a code block. A diagram
+        /// is 2D art on a fixed grid: word-wrapping a row moves its overflow
+        /// onto a row of its own, where it reads as a second broken diagram
+        /// instead of a continuation, so an over-wide row is clipped instead.
+        diagram: bool,
     },
     ListItem {
         list_id: usize,
@@ -56,6 +83,11 @@ pub enum LineMeta {
 pub struct Line {
     pub spans: Vec<StyledSpan>,
     pub meta: LineMeta,
+    /// Set when this line continues the previous one because `wrap_lines` broke
+    /// it to fit, holding the content whitespace dropped at the break (often
+    /// empty). Lets a copy rejoin the pieces instead of pasting a newline the
+    /// document does not have.
+    pub soft_wrap: Option<String>,
 }
 
 impl Line {
@@ -63,6 +95,7 @@ impl Line {
         Line {
             spans: vec![],
             meta: LineMeta::None,
+            ..Default::default()
         }
     }
 
@@ -71,6 +104,47 @@ impl Line {
             .iter()
             .map(|s| UnicodeWidthStr::width(s.text.as_str()))
             .sum()
+    }
+
+    /// Total number of characters across all spans.
+    ///
+    /// This is a character count, not a display width: wide characters (CJK,
+    /// emoji) count once here but occupy two columns on screen.
+    pub fn char_len(&self) -> usize {
+        self.spans.iter().map(|s| s.text.chars().count()).sum()
+    }
+
+    /// Maps a display column to a character offset in the line's concatenated text.
+    ///
+    /// Selection ranges are stored as character offsets (matching the units
+    /// `apply_search_highlights` works in), while mouse events arrive as display
+    /// columns, so the two need bridging. A column landing on either cell of a
+    /// wide character resolves to that character's offset. Characters that take no
+    /// cell of their own (combining marks, variation selectors, the tail of a
+    /// joined emoji) never match; they stay attached to the preceding base
+    /// character. Widths are measured on the text so far, as rendering does,
+    /// because such a sequence is not as wide as its characters added up. Columns
+    /// past the end of the line return the total character count, so dragging past
+    /// end-of-line selects to end-of-line.
+    pub fn char_offset_at_col(&self, col: usize) -> usize {
+        let mut span_col = 0;
+        let mut chars = 0;
+        for span in &self.spans {
+            let mut width = 0;
+            let mut base = chars;
+            for (i, ch) in span.text.char_indices() {
+                if UnicodeWidthChar::width(ch).unwrap_or(0) > 0 {
+                    base = chars;
+                }
+                width = UnicodeWidthStr::width(&span.text[..i + ch.len_utf8()]);
+                if col < span_col + width {
+                    return base;
+                }
+                chars += 1;
+            }
+            span_col += width;
+        }
+        chars
     }
 }
 
@@ -94,6 +168,8 @@ pub fn wrap_lines(lines: &[Line], width: usize) -> Vec<Line> {
     for line in lines {
         if line.spans.is_empty() || line.display_width() <= width {
             result.push(line.clone());
+        } else if matches!(line.meta, LineMeta::CodeContent { diagram: true, .. }) {
+            result.push(clip_line(line, width));
         } else if line
             .spans
             .first()
@@ -111,6 +187,7 @@ pub fn wrap_lines(lines: &[Line], width: usize) -> Vec<Line> {
             let content_line = Line {
                 spans: line.spans.iter().skip(1).cloned().collect(),
                 meta: LineMeta::None,
+                ..Default::default()
             };
             let wrapped = word_wrap(&content_line, inner_width);
             let prefix_span = StyledSpan {
@@ -144,9 +221,61 @@ pub fn wrap_lines(lines: &[Line], width: usize) -> Vec<Line> {
     result
 }
 
+/// Cut `line` down to `width` display columns, dropping the overflow.
+///
+/// Used for rows that are laid out on a fixed grid rather than written as
+/// prose. Wrapping such a row would reflow it into a shape that no longer
+/// lines up with the rows above and below it, and the viewer paints a line in
+/// full whatever its width, so leaving it long would run it past the border
+/// and shift every row after it.
+fn clip_line(line: &Line, width: usize) -> Line {
+    let mut spans: Vec<StyledSpan> = Vec::new();
+    let mut col = 0;
+    for span in &line.spans {
+        let span_width = UnicodeWidthStr::width(span.text.as_str());
+        if col + span_width <= width {
+            col += span_width;
+            spans.push(span.clone());
+            continue;
+        }
+        // The span that straddles the edge is cut at a character boundary and
+        // everything past it is dropped.
+        let mut text = String::new();
+        for ch in span.text.chars() {
+            let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if col + ch_width > width {
+                break;
+            }
+            col += ch_width;
+            text.push(ch);
+        }
+        if !text.is_empty() {
+            spans.push(StyledSpan {
+                text,
+                style: span.style.clone(),
+            });
+        }
+        break;
+    }
+    Line {
+        spans,
+        meta: line.meta.clone(),
+        ..Default::default()
+    }
+}
+
 fn word_wrap(line: &Line, width: usize) -> Vec<Line> {
     let mut segments: Vec<StyledSpan> = Vec::new();
     for span in &line.spans {
+        if span.text.is_empty() {
+            // A zero-width span draws nothing but still carries its style, and
+            // `decoration` is part of that style. A blank line inside a code
+            // block is marked as content by exactly such a span; dropping it
+            // here would leave the row entirely frame, so a copied selection
+            // would swallow the blank line instead of preserving it.
+            segments.push(span.clone());
+            continue;
+        }
         let mut chars = span.text.chars().peekable();
         while chars.peek().is_some() {
             let is_ws = chars.peek().unwrap().is_whitespace();
@@ -168,6 +297,10 @@ fn word_wrap(line: &Line, width: usize) -> Vec<Line> {
     let mut lines = Vec::new();
     let mut current: Vec<StyledSpan> = Vec::new();
     let mut col: usize = 0;
+    // `soft_wrap` of the line being built: None for the first, then the content
+    // whitespace dropped at the break before it. Dropped frame padding is not
+    // content, so it is not recorded.
+    let mut gap: Option<String> = None;
 
     for seg in &segments {
         let seg_width = UnicodeWidthStr::width(seg.text.as_str());
@@ -179,19 +312,32 @@ fn word_wrap(line: &Line, width: usize) -> Vec<Line> {
             .unwrap_or(false);
 
         if !is_ws && col + seg_width > width && col > 0 {
-            if let Some(last) = current.last()
-                && last.text.chars().all(|c| c.is_whitespace())
-            {
-                current.pop();
-            }
+            // An empty span is a content marker, not whitespace: keep it.
+            let dropped = current
+                .last()
+                .is_some_and(|l| !l.text.is_empty() && l.text.chars().all(char::is_whitespace))
+                .then(|| current.pop())
+                .flatten();
             lines.push(Line {
                 spans: std::mem::take(&mut current),
                 meta: LineMeta::None,
+                soft_wrap: gap.take(),
             });
+            gap = Some(
+                dropped
+                    .filter(|d| !d.style.decoration)
+                    .map(|d| d.text)
+                    .unwrap_or_default(),
+            );
             col = 0;
         }
 
         if col == 0 && is_ws && !lines.is_empty() {
+            if !seg.style.decoration
+                && let Some(gap) = gap.as_mut()
+            {
+                gap.push_str(&seg.text);
+            }
             continue;
         }
 
@@ -219,7 +365,9 @@ fn word_wrap(line: &Line, width: usize) -> Vec<Line> {
                     lines.push(Line {
                         spans: std::mem::take(&mut current),
                         meta: LineMeta::None,
+                        soft_wrap: gap.take(),
                     });
+                    gap = Some(String::new());
                     col = 0;
                 }
             }
@@ -237,6 +385,7 @@ fn word_wrap(line: &Line, width: usize) -> Vec<Line> {
         lines.push(Line {
             spans: current,
             meta: LineMeta::None,
+            soft_wrap: gap.take(),
         });
     }
 
@@ -259,6 +408,7 @@ mod tests {
                 style: Style::default(),
             }],
             meta: LineMeta::None,
+            ..Default::default()
         }
     }
 
@@ -274,6 +424,47 @@ mod tests {
         let wrapped = wrap_lines(&lines, 80);
         assert_eq!(wrapped.len(), 1);
         assert_eq!(line_text(&wrapped[0]), "hello");
+    }
+
+    #[test]
+    fn wrapping_preserves_zero_width_spans() {
+        // A zero-width span draws nothing but carries its style, and callers use
+        // that style to mark a row as content. Dropping it during wrapping would
+        // turn a blank code line into a row of pure frame.
+        let marker = StyledSpan {
+            text: String::new(),
+            style: Style {
+                decoration: false,
+                ..Default::default()
+            },
+        };
+        let line = Line {
+            spans: vec![
+                StyledSpan {
+                    text: "  │ ".to_string(),
+                    style: Style::frame(),
+                },
+                marker,
+                StyledSpan {
+                    text: format!("{} │", " ".repeat(40)),
+                    style: Style::frame(),
+                },
+            ],
+            meta: LineMeta::None,
+            ..Default::default()
+        };
+        assert!(
+            line.display_width() > 20,
+            "fixture must exceed the wrap width so word_wrap actually runs"
+        );
+        let wrapped = wrap_lines(&[line], 20);
+        assert!(
+            wrapped
+                .iter()
+                .flat_map(|l| &l.spans)
+                .any(|s| s.text.is_empty() && !s.style.decoration),
+            "the zero-width content marker was dropped by wrapping"
+        );
     }
 
     #[test]
@@ -349,16 +540,73 @@ mod tests {
     #[test]
     fn code_meta_propagated_to_first_wrapped_line_only() {
         let mut line = plain_line("some very long code line content here");
-        line.meta = LineMeta::CodeContent { block_id: 5 };
+        line.meta = LineMeta::CodeContent {
+            block_id: 5,
+            diagram: false,
+        };
         let wrapped = wrap_lines(&[line], 10);
         assert!(wrapped.len() >= 2);
         assert!(matches!(
             wrapped[0].meta,
-            LineMeta::CodeContent { block_id: 5 }
+            LineMeta::CodeContent { block_id: 5, .. }
         ));
         for l in &wrapped[1..] {
             assert!(matches!(l.meta, LineMeta::None));
         }
+    }
+
+    #[test]
+    fn diagram_row_is_clipped_rather_than_wrapped() {
+        let mut line = plain_line("┌────────┐ and a tail that does not fit");
+        line.meta = LineMeta::CodeContent {
+            block_id: 1,
+            diagram: true,
+        };
+        let wrapped = wrap_lines(&[line], 10);
+        assert_eq!(wrapped.len(), 1, "a diagram row must stay on one row");
+        assert_eq!(line_text(&wrapped[0]), "┌────────┐");
+    }
+
+    #[test]
+    fn clipped_diagram_row_keeps_its_meta() {
+        let mut line = plain_line("┌────────┐ and a tail that does not fit");
+        line.meta = LineMeta::CodeContent {
+            block_id: 7,
+            diagram: true,
+        };
+        let wrapped = wrap_lines(&[line], 10);
+        assert!(matches!(
+            wrapped[0].meta,
+            LineMeta::CodeContent {
+                block_id: 7,
+                diagram: true
+            }
+        ));
+    }
+
+    #[test]
+    fn diagram_row_that_fits_is_untouched() {
+        let mut line = plain_line("┌──────┐");
+        line.meta = LineMeta::CodeContent {
+            block_id: 1,
+            diagram: true,
+        };
+        let wrapped = wrap_lines(&[line], 40);
+        assert_eq!(wrapped.len(), 1);
+        assert_eq!(line_text(&wrapped[0]), "┌──────┐");
+    }
+
+    #[test]
+    fn code_rows_still_wrap() {
+        // Only diagrams are clipped. A code block is text, and its long lines
+        // wrap as they always did.
+        let mut line = plain_line("some very long code line content here");
+        line.meta = LineMeta::CodeContent {
+            block_id: 2,
+            diagram: false,
+        };
+        let wrapped = wrap_lines(&[line], 10);
+        assert!(wrapped.len() >= 2);
     }
 
     #[test]
@@ -457,6 +705,7 @@ mod tests {
                 },
             ],
             meta: LineMeta::None,
+            ..Default::default()
         };
         // Width 10 should force a wrap within the second span
         let wrapped = wrap_lines(&[line], 10);
@@ -499,6 +748,7 @@ mod tests {
                 },
             ],
             meta: LineMeta::None,
+            ..Default::default()
         };
         let wrapped = wrap_lines(&[line], 30);
         assert!(wrapped.len() >= 2, "blockquote should wrap");
@@ -541,6 +791,7 @@ mod tests {
                 text: "a heading inside a blockquote that is long enough to wrap around"
                     .to_string(),
             },
+            ..Default::default()
         };
         let wrapped = wrap_lines(&[line], 30);
         assert!(wrapped.len() >= 2, "blockquote heading should wrap");
@@ -574,8 +825,111 @@ mod tests {
                 },
             ],
             meta: LineMeta::None,
+            ..Default::default()
         };
         let wrapped = wrap_lines(&[line], 80);
         assert_eq!(wrapped.len(), 1);
+    }
+
+    #[test]
+    fn char_offset_at_col_ascii_is_identity() {
+        let line = plain_line("hello");
+        for col in 0..5 {
+            assert_eq!(line.char_offset_at_col(col), col);
+        }
+    }
+
+    #[test]
+    fn char_offset_at_col_past_end_returns_char_len() {
+        let line = plain_line("hello");
+        assert_eq!(line.char_offset_at_col(5), 5);
+        assert_eq!(line.char_offset_at_col(99), 5);
+    }
+
+    #[test]
+    fn char_offset_at_col_empty_line_is_zero() {
+        assert_eq!(Line::empty().char_offset_at_col(0), 0);
+        assert_eq!(Line::empty().char_offset_at_col(40), 0);
+    }
+
+    #[test]
+    fn char_offset_at_col_wide_chars() {
+        // "日本語" is 3 chars occupying 6 columns (2 each).
+        let line = plain_line("日本語");
+        assert_eq!(line.display_width(), 6);
+        assert_eq!(line.char_len(), 3);
+        // Both cells of each wide char resolve to that char's offset.
+        assert_eq!(line.char_offset_at_col(0), 0);
+        assert_eq!(line.char_offset_at_col(1), 0);
+        assert_eq!(line.char_offset_at_col(2), 1);
+        assert_eq!(line.char_offset_at_col(3), 1);
+        assert_eq!(line.char_offset_at_col(4), 2);
+        assert_eq!(line.char_offset_at_col(5), 2);
+        assert_eq!(line.char_offset_at_col(6), 3);
+    }
+
+    #[test]
+    fn char_offset_at_col_mixed_widths_within_one_span() {
+        // "a日b" — 3 chars, 4 columns: a@0, 日@1-2, b@3
+        let line = plain_line("a日b");
+        assert_eq!(line.display_width(), 4);
+        assert_eq!(line.char_offset_at_col(0), 0);
+        assert_eq!(line.char_offset_at_col(1), 1);
+        assert_eq!(line.char_offset_at_col(2), 1);
+        assert_eq!(line.char_offset_at_col(3), 2);
+    }
+
+    #[test]
+    fn char_offset_at_col_spans_multiple_spans() {
+        let line = Line {
+            spans: vec![
+                StyledSpan {
+                    text: "ab".to_string(),
+                    style: Style::default(),
+                },
+                StyledSpan {
+                    text: "日".to_string(),
+                    style: Style::default(),
+                },
+                StyledSpan {
+                    text: "cd".to_string(),
+                    style: Style::default(),
+                },
+            ],
+            meta: LineMeta::None,
+            ..Default::default()
+        };
+        assert_eq!(line.char_len(), 5);
+        assert_eq!(line.display_width(), 6);
+        assert_eq!(line.char_offset_at_col(1), 1); // 'b'
+        assert_eq!(line.char_offset_at_col(2), 2); // 日, first cell
+        assert_eq!(line.char_offset_at_col(3), 2); // 日, second cell
+        assert_eq!(line.char_offset_at_col(4), 3); // 'c'
+        assert_eq!(line.char_offset_at_col(5), 4); // 'd'
+    }
+
+    #[test]
+    fn char_offset_at_col_matches_rendered_emoji_width() {
+        // Sequences are narrower or wider than the sum of their characters:
+        // a variation selector widens its base, a joiner merges two emoji.
+        for (text, next) in [("⚠\u{fe0f}x", 2), ("👩\u{200d}💻x", 3)] {
+            let line = plain_line(text);
+            assert_eq!(line.display_width(), 3, "{text}");
+            assert_eq!(line.char_offset_at_col(0), 0, "{text}");
+            assert_eq!(line.char_offset_at_col(1), 0, "{text}");
+            assert_eq!(line.char_offset_at_col(2), next, "{text}");
+        }
+    }
+
+    #[test]
+    fn char_offset_at_col_zero_width_marks_stay_with_base_char() {
+        // "e" + combining acute accent: 2 chars, 1 column.
+        let line = plain_line("e\u{0301}x");
+        assert_eq!(line.char_len(), 3);
+        assert_eq!(line.display_width(), 2);
+        // Column 0 resolves to the base 'e', not the combining mark.
+        assert_eq!(line.char_offset_at_col(0), 0);
+        // Column 1 is 'x', which is char offset 2 (past the mark).
+        assert_eq!(line.char_offset_at_col(1), 2);
     }
 }

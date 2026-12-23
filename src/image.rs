@@ -26,19 +26,42 @@ pub enum ImageProtocol {
     HalfBlock,
 }
 
-/// Query whether the active tmux session has `allow-passthrough` set to `on`
-/// or `all`.  Returns `false` on any error (tmux not found, option absent, etc.).
+/// Build the `tmux show-options` arguments that print the effective
+/// `allow-passthrough` value for `pane` (the contents of `$TMUX_PANE`).
+///
+/// `-p -A` reads pane scope, inheriting from window/global when unset, and
+/// `-v` prints the bare value without the option name.  The explicit `-t`
+/// matters: without it tmux resolves the session's *active* pane, which is not
+/// necessarily the one mdterm runs in (e.g. `tmux split-window -d mdterm …`).
+fn tmux_passthrough_args(pane: Option<&str>) -> Vec<&str> {
+    let mut args = vec!["show-options", "-p", "-A", "-v"];
+    if let Some(pane) = pane.filter(|p| !p.is_empty()) {
+        args.extend(["-t", pane]);
+    }
+    args.push("allow-passthrough");
+    args
+}
+
+/// Query whether the *current pane's effective* `allow-passthrough` value is
+/// `on` or `all`.  Returns `false` on any error (tmux not found, option
+/// absent, etc.).
 ///
 /// DCS passthrough (`\x1bPtmux;…\x1b\\`) is the mechanism used to forward
 /// Kitty graphics sequences and iTerm2 inline-image OSC sequences through
-/// tmux to the outer terminal.  Without `allow-passthrough on` in tmux.conf,
-/// tmux silently drops every DCS sequence.
+/// tmux to the outer terminal.  Without `allow-passthrough on` (or `all`)
+/// active for this pane, tmux silently drops every DCS sequence.
+///
+/// Queries this pane's scope rather than `-g` (global only), so a pane-level
+/// override such as `tmux set -p allow-passthrough on` — which lets a single
+/// invocation opt in without touching the global tmux.conf default — is
+/// actually detected.
 ///
 /// This is intentionally a blocking subprocess call: it runs once at startup
 /// during protocol detection and typically completes in under 5 ms.
 fn tmux_allows_passthrough() -> bool {
+    let pane = std::env::var("TMUX_PANE").ok();
     std::process::Command::new("tmux")
-        .args(["show-options", "-g", "allow-passthrough"])
+        .args(tmux_passthrough_args(pane.as_deref()))
         .output()
         .ok()
         .and_then(|out| {
@@ -48,15 +71,7 @@ fn tmux_allows_passthrough() -> bool {
                 None
             }
         })
-        .is_some_and(|s| {
-            // Output format: "allow-passthrough on\n" or "allow-passthrough all\n"
-            let val = s
-                .trim()
-                .strip_prefix("allow-passthrough")
-                .unwrap_or("")
-                .trim();
-            val == "on" || val == "all"
-        })
+        .is_some_and(|s| matches!(s.trim(), "on" | "all"))
 }
 
 /// Parse the running tmux version string into (major, minor).
@@ -164,9 +179,10 @@ pub fn detect_protocol() -> ImageProtocol {
     // place via U+10EEEE characters that tmux treats as normal text.
     //
     // IMPORTANT: DCS passthrough only reaches the outer terminal when
-    // `allow-passthrough on` (or `all`) is set in tmux.conf.  Without
-    // that option, tmux silently drops every DCS sequence while the
-    // U+10EEEE placeholder characters still pass through as plain text.
+    // `allow-passthrough on` (or `all`) is active for this pane (whether via
+    // tmux.conf or a pane-level override).  Without it, tmux silently drops
+    // every DCS sequence while the U+10EEEE placeholder characters still
+    // pass through as plain text.
     // The outer Kitty-compatible terminal then renders an orange
     // "unknown image" rectangle for each placeholder cell.  We therefore
     // query tmux at startup and only select protocols that require DCS
@@ -3020,6 +3036,26 @@ mod tests {
         // _env restores all saved vars on drop.
     }
 
+    #[test]
+    fn tmux_passthrough_args_target_the_calling_pane() {
+        assert_eq!(
+            tmux_passthrough_args(Some("%3")),
+            [
+                "show-options",
+                "-p",
+                "-A",
+                "-v",
+                "-t",
+                "%3",
+                "allow-passthrough"
+            ]
+        );
+        // Without a usable $TMUX_PANE, let tmux pick the pane.
+        let untargeted = ["show-options", "-p", "-A", "-v", "allow-passthrough"];
+        assert_eq!(tmux_passthrough_args(None), untargeted);
+        assert_eq!(tmux_passthrough_args(Some("")), untargeted);
+    }
+
     /// When a Kitty-compatible terminal (e.g. Ghostty) is detected inside tmux
     /// but `tmux show-options` does NOT confirm `allow-passthrough on`, the
     /// protocol must fall back to `HalfBlock`.  Without passthrough, tmux drops
@@ -3027,7 +3063,7 @@ mod tests {
     /// indicator for each U+10EEEE placeholder character.
     ///
     /// In the CI test environment no tmux server is running, so
-    /// `tmux show-options -g allow-passthrough` exits with an error and
+    /// `tmux show-options … allow-passthrough` exits with an error and
     /// `tmux_allows_passthrough()` returns `false`.  The test exploits this to
     /// exercise the fallback path without needing a mock.
     #[test]
@@ -3103,7 +3139,7 @@ mod tests {
         assert!(
             buf.windows(header_prefix.len()).any(|w| w == header_prefix),
             "header not found in output.\nGot (hex): {:?}",
-            &buf
+            buf
         );
 
         // ── Check placeholder rows ────────────────────────────────────────

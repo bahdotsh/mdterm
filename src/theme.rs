@@ -60,6 +60,11 @@ pub struct Theme {
     pub search_current_fg: Color,
     pub search_no_match: Color,
 
+    // Mouse selection (blue-family, so a search hit inside a selection stays legible
+    // against the amber search colors above)
+    pub selection_bg: Color,
+    pub selection_fg: Color,
+
     // Overlays (TOC, link picker, fuzzy search)
     pub overlay_bg: Color,
     pub overlay_border: Color,
@@ -89,15 +94,108 @@ pub struct Theme {
     pub json_bracket: Color,
     pub json_path: Color,
     pub json_focus_bg: Color,
+}
 
-    is_dark: bool,
+/// syntect themes that ship with `ThemeSet::load_defaults()`.
+const SYNTECT_THEMES: &[&str] = &[
+    "InspiredGitHub",
+    "Solarized (dark)",
+    "Solarized (light)",
+    "base16-eighties.dark",
+    "base16-mocha.dark",
+    "base16-ocean.dark",
+    "base16-ocean.light",
+];
+
+/// Generates the theme-file key lookup from a single list of color fields.
+/// The exhaustive destructuring makes it a compile error to add a field to
+/// `Theme` without listing it here.
+macro_rules! color_fields {
+    ($($field:ident),* $(,)?) => {
+        impl Theme {
+            fn color_mut(&mut self, key: &str) -> Option<&mut Color> {
+                let Theme { syntect_theme: _, $($field),* } = self;
+                match key {
+                    $(stringify!($field) => Some($field),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+color_fields!(
+    bg,
+    fg,
+    border,
+    title,
+    position,
+    help_hint,
+    scrollbar_track,
+    scrollbar_thumb,
+    h1,
+    h2,
+    h3,
+    h4,
+    h5,
+    h6,
+    heading_separator,
+    code_bg,
+    code_border,
+    code_label,
+    inline_code_fg,
+    inline_code_bg,
+    inline_code_tick,
+    blockquote_bar,
+    link,
+    link_url,
+    bullet,
+    task_done,
+    task_pending,
+    rule,
+    table_border,
+    table_header,
+    search_prompt,
+    search_match_bg,
+    search_current_bg,
+    search_current_fg,
+    search_no_match,
+    selection_bg,
+    selection_fg,
+    overlay_bg,
+    overlay_border,
+    overlay_selected_bg,
+    overlay_selected_fg,
+    overlay_text,
+    overlay_muted,
+    image_fg,
+    slide_indicator,
+    math_fg,
+    line_number,
+    json_key,
+    json_string,
+    json_number,
+    json_bool,
+    json_null,
+    json_bracket,
+    json_path,
+    json_focus_bg,
+);
+
+/// Parse a 6-digit hex color with an optional leading `#`.
+fn parse_hex_color(value: &str) -> Option<Color> {
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let rgb = u32::from_str_radix(hex, 16).ok()?;
+    let [_, r, g, b] = rgb.to_be_bytes();
+    Some(Color::Rgb { r, g, b })
 }
 
 impl Theme {
     pub fn dark() -> Self {
         Self {
-            is_dark: true,
-
             bg: Color::Rgb {
                 r: 30,
                 g: 30,
@@ -285,6 +383,17 @@ impl Theme {
                 b: 168,
             },
 
+            selection_bg: Color::Rgb {
+                r: 54,
+                g: 78,
+                b: 126,
+            },
+            selection_fg: Color::Rgb {
+                r: 205,
+                g: 214,
+                b: 244,
+            },
+
             overlay_bg: Color::Rgb {
                 r: 36,
                 g: 39,
@@ -382,8 +491,6 @@ impl Theme {
 
     pub fn light() -> Self {
         Self {
-            is_dark: false,
-
             bg: Color::Rgb {
                 r: 239,
                 g: 241,
@@ -571,6 +678,17 @@ impl Theme {
                 b: 57,
             },
 
+            selection_bg: Color::Rgb {
+                r: 179,
+                g: 202,
+                b: 245,
+            },
+            selection_fg: Color::Rgb {
+                r: 76,
+                g: 79,
+                b: 105,
+            },
+
             overlay_bg: Color::Rgb {
                 r: 230,
                 g: 233,
@@ -666,16 +784,117 @@ impl Theme {
         }
     }
 
-    pub fn toggle(&self) -> Self {
-        if self.is_dark {
-            Self::light()
-        } else {
-            Self::dark()
+    /// Apply the contents of a theme file on top of this theme.
+    ///
+    /// Invalid entries keep the current value and are reported in the returned
+    /// warnings, so one bad line never discards the rest of the file.
+    pub fn with_overrides(mut self, contents: &str) -> (Self, Vec<String>) {
+        let table = match contents.parse::<toml::Table>() {
+            Ok(table) => table,
+            Err(e) => return (self, vec![e.to_string().trim_end().to_string()]),
+        };
+
+        let mut warnings = Vec::new();
+        for (key, value) in &table {
+            if key == "syntect_theme" {
+                match SYNTECT_THEMES.iter().find(|t| value.as_str() == Some(t)) {
+                    Some(name) => self.syntect_theme = name,
+                    None => warnings.push(format!(
+                        "syntect_theme: unknown theme {value}, expected one of: {}",
+                        SYNTECT_THEMES.join(", ")
+                    )),
+                }
+            } else if let Some(color) = self.color_mut(key) {
+                match value.as_str().and_then(parse_hex_color) {
+                    Some(parsed) => *color = parsed,
+                    None => warnings.push(format!(
+                        "{key}: invalid color {value}, expected 6 hex digits like \"#1e1e2e\""
+                    )),
+                }
+            } else {
+                warnings.push(format!("unknown key {key:?}"));
+            }
+        }
+        (self, warnings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: Color = Color::Rgb { r: 255, g: 0, b: 0 };
+
+    #[test]
+    fn hex_colors_parse_with_and_without_hash() {
+        let expected = Some(Color::Rgb {
+            r: 0x1e,
+            g: 0x2F,
+            b: 0x3a,
+        });
+        assert_eq!(parse_hex_color("1e2F3a"), expected);
+        assert_eq!(parse_hex_color("#1e2F3a"), expected);
+    }
+
+    #[test]
+    fn malformed_hex_colors_are_rejected() {
+        // "aé€" is six bytes but not sliceable at every byte offset.
+        for value in [
+            "", "#", "fff", "1234567", "zzzzzz", "+f+f+f", "##12345", "aé€",
+        ] {
+            assert_eq!(parse_hex_color(value), None, "{value:?}");
         }
     }
 
-    #[allow(dead_code)]
-    pub fn name(&self) -> &'static str {
-        if self.is_dark { "dark" } else { "light" }
+    #[test]
+    fn overrides_replace_only_listed_fields() {
+        let base = Theme::dark();
+        let (theme, warnings) =
+            Theme::dark().with_overrides("bg = \"#ff0000\"\nsyntect_theme = \"base16-mocha.dark\"");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(theme.bg, RED);
+        assert_eq!(theme.syntect_theme, "base16-mocha.dark");
+        assert_eq!(theme.fg, base.fg);
+    }
+
+    #[test]
+    fn bad_entries_warn_and_keep_the_rest() {
+        let base = Theme::dark();
+        let (theme, warnings) = Theme::dark().with_overrides(
+            "bg = 0\nfg = \"zzzzzz\"\nheading1 = \"ffffff\"\nsyntect_theme = \"nope\"\nh1 = \"ff0000\"",
+        );
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert_eq!(theme.bg, base.bg);
+        assert_eq!(theme.fg, base.fg);
+        assert_eq!(theme.syntect_theme, base.syntect_theme);
+        assert_eq!(theme.h1, RED);
+    }
+
+    #[test]
+    fn invalid_toml_warns_and_keeps_defaults() {
+        let (theme, warnings) = Theme::light().with_overrides("bg = ");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(theme.bg, Theme::light().bg);
+    }
+
+    #[test]
+    fn syntect_theme_names_match_bundled_set() {
+        let set = syntect::highlighting::ThemeSet::load_defaults();
+        let bundled: Vec<&str> = set.themes.keys().map(String::as_str).collect();
+        assert_eq!(bundled, SYNTECT_THEMES);
+    }
+
+    #[test]
+    fn sample_themes_load_without_warnings() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("themes");
+        let mut count = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let contents = std::fs::read_to_string(&path).unwrap();
+            let (_, warnings) = Theme::dark().with_overrides(&contents);
+            assert!(warnings.is_empty(), "{}: {warnings:?}", path.display());
+            count += 1;
+        }
+        assert!(count > 0);
     }
 }
