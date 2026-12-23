@@ -24,7 +24,8 @@ use crate::label::LabelSet;
 use crate::markdown::{RenderOptions, SyntectRes};
 use crate::screen::{Area, Screen};
 use crate::style::{
-    DocumentInfo, Line, LineMeta, Overflow, Style, StyledSpan, slice_columns, wrap_lines_with,
+    DocumentInfo, Line, LineMeta, Overflow, Reminder, Style, StyledSpan, slice_columns,
+    wrap_lines_with,
 };
 use crate::theme::Theme;
 
@@ -650,91 +651,27 @@ struct ReminderEntry {
 /// Longest text kept for a reminder; the overlay shows what fits of it.
 const REMINDER_TEXT_CHARS: usize = 240;
 
-/// Finds the labels in wrapped lines, each with the text that follows it up to
-/// the next label or the end of its paragraph, list item, definition or table
-/// cell. The text doesn't depend on where the lines were wrapped.
-fn collect_reminders(lines: &[Line]) -> Vec<ReminderEntry> {
-    let mut entries: Vec<ReminderEntry> = Vec::new();
-    // Whether text is still added to the last entry, and the label of the last
-    // span
-    let mut open = false;
-    let mut prev_label = None;
-    // Whether the last line was a block of its own, like a heading
-    let mut after_block = false;
-    // Whether the last line was blank
-    let mut after_blank = false;
+/// Finds the line each label of the document starts on.
+fn collect_reminders(lines: &[Line], reminders: &[Reminder]) -> Vec<ReminderEntry> {
+    let mut line_of = vec![None; reminders.len()];
     for (line_idx, line) in lines.iter().enumerate() {
-        // An image has lines of its own, but the paragraph goes on after it
-        if matches!(line.meta, LineMeta::Image { .. }) {
-            continue;
-        }
-        let is_table = matches!(line.meta, LineMeta::Table);
-        // A blank line in a blockquote still has the bar
-        if !is_table
-            && line
-                .spans
-                .iter()
-                .all(|span| span.style.decoration || span.text.is_empty())
-        {
-            after_blank = true;
-            continue;
-        }
-        let is_block = !matches!(
-            line.meta,
-            LineMeta::None | LineMeta::ListItem { .. } | LineMeta::TaskItem { .. }
-        );
-        if let Some(gap) = &line.soft_wrap {
-            // Put back the whitespace that wrapping has dropped
-            if open && let Some(entry) = entries.last_mut() {
-                entry.text.push_str(gap);
-            }
-            // A label that wrapping has split has no whitespace at the break
-            if !gap.is_empty() {
-                prev_label = None;
-            }
-        } else {
-            let new_paragraph = after_blank && !line.resumes_paragraph;
-            if is_block || after_block || line.starts_item || new_paragraph {
-                open = false;
-            }
-            prev_label = None;
-            if open && let Some(entry) = entries.last_mut() {
-                entry.text.push(' ');
-            }
-        }
-        after_block = is_block;
-        after_blank = false;
-        for span in &line.spans {
-            if span.style.decoration {
-                // The rule between two cells of a table
-                open &= !is_table;
-                continue;
-            }
-            match span.style.label {
-                // The rest of a label that wrapping has split
-                Some(label) if prev_label == Some(label) && open => {}
-                Some(label) => {
-                    entries.push(ReminderEntry {
-                        line_idx,
-                        label,
-                        text: String::new(),
-                    });
-                    open = true;
-                }
-                None => {
-                    if open && let Some(entry) = entries.last_mut() {
-                        entry.text.push_str(&span.text);
-                    }
-                }
-            }
-            prev_label = span.style.label;
+        for label in line.spans.iter().filter_map(|span| span.style.label) {
+            // Wrapping can split a label, which then starts on the first line
+            line_of[label].get_or_insert(line_idx);
         }
     }
-    for entry in &mut entries {
-        let text = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
-        entry.text = text.chars().take(REMINDER_TEXT_CHARS).collect();
-    }
-    entries
+    reminders
+        .iter()
+        .zip(line_of)
+        .filter_map(|(reminder, line_idx)| {
+            let text = reminder.text.split_whitespace().collect::<Vec<_>>();
+            Some(ReminderEntry {
+                line_idx: line_idx?,
+                label: reminder.label,
+                text: text.join(" ").chars().take(REMINDER_TEXT_CHARS).collect(),
+            })
+        })
+        .collect()
 }
 
 /// The display width is a maximum, so a narrower terminal wins.
@@ -767,9 +704,7 @@ impl ViewerState {
             theme: opts.theme,
             alternate_theme: opts.alternate_theme,
             wrapped: Vec::new(),
-            doc_info: DocumentInfo {
-                code_blocks: Vec::new(),
-            },
+            doc_info: DocumentInfo::default(),
             offset: 0,
             h_offset: 0,
             cols: limit_cols(cols, opts.width_override),
@@ -1353,7 +1288,7 @@ impl ViewerState {
             }
         }
 
-        self.reminder_entries = collect_reminders(&self.wrapped);
+        self.reminder_entries = collect_reminders(&self.wrapped, &self.doc_info.reminders);
         self.clamp_reminders();
         if self.reminder_entries.is_empty() && self.mode == ViewMode::Reminders {
             self.set_mode(ViewMode::Normal);
@@ -3049,9 +2984,7 @@ fn handle_toc(state: &mut ViewerState, code: KeyCode) {
         return;
     }
 
-    let viewport = state.viewport();
-    let box_h = (count + 2).min(viewport.saturating_sub(4).max(3));
-    let visible_entries = box_h.saturating_sub(2).max(1);
+    let visible_entries = state.list_visible_entries(count);
 
     match code {
         KeyCode::Esc | KeyCode::Char('o') | KeyCode::Char('q') => {
@@ -7737,6 +7670,23 @@ mod tests {
             ("TODO: a $$x$$\n\nnext".to_string(), "a x".to_string()),
             ("- TODO: a $$x$$\n- next".to_string(), "a x".to_string()),
             ("- TODO: a $$x$$\n  > next".to_string(), "a x".to_string()),
+            // A block in a tight list item ends its text
+            (format!("- TODO: {long}\n  > next"), long.to_string()),
+            (format!("> - TODO: {long}\n>   > next"), long.to_string()),
+            (
+                format!("- TODO: {long}\n  ```\n  code\n  ```\n  next"),
+                long.to_string(),
+            ),
+            // Cells of a table wrap on their own
+            (
+                format!("| a | b |\n|---|---|\n| TODO: {long} | {long} |\n| c | d |"),
+                long.to_string(),
+            ),
+            (
+                format!("| a | b |\n|---|---|\n| {long} | TODO: {long} |\n| c | d |"),
+                long.to_string(),
+            ),
+            (format!("TODO: a<br>{long}\n\nnext"), format!("a {long}")),
             // Wrapping breaks a word that is too long without a space
             (format!("TODO: {}", "x".repeat(100)), "x".repeat(100)),
         ] {
@@ -7747,6 +7697,27 @@ mod tests {
                 let expected = vec![("TODO".to_string(), &*expected)];
                 assert_eq!(reminders(&state), expected, "{doc:?} at {cols} columns");
             }
+        }
+    }
+
+    #[test]
+    fn reminders_list_page_and_end_keys() {
+        let mut state = make_state(&[], &"TODO: item\n\n".repeat(60), None);
+        key(&mut state, KeyCode::Char('r'));
+        let page = state.reminders_visible_entries();
+        assert!(page < 59);
+        for (code, expected) in [
+            (KeyCode::PageDown, page),
+            (KeyCode::PageUp, 0),
+            (KeyCode::End, 59),
+            (KeyCode::PageDown, 59),
+            (KeyCode::PageUp, 59 - page),
+            (KeyCode::Home, 0),
+        ] {
+            key(&mut state, code);
+            assert_eq!(state.reminder_selected, expected, "{code:?}");
+            let shown = state.reminder_scroll..state.reminder_scroll + page;
+            assert!(shown.contains(&expected), "{code:?}");
         }
     }
 

@@ -4,7 +4,7 @@ use crossterm::style::Color;
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
-use crate::style::{CodeBlockContent, DocumentInfo, Line, LineMeta, Style, StyledSpan};
+use crate::style::{DocumentInfo, Line, LineMeta, Style, StyledSpan};
 use crate::theme::Theme;
 
 /// Maximum key width used for value alignment (prevents excessive padding)
@@ -23,12 +23,7 @@ pub fn render(
         width,
     };
     renderer.render_root(&value);
-    Ok((
-        renderer.lines,
-        DocumentInfo {
-            code_blocks: Vec::<CodeBlockContent>::new(),
-        },
-    ))
+    Ok((renderer.lines, DocumentInfo::default()))
 }
 
 // ── Shared span/line builders ─────────────────────────────────────
@@ -952,13 +947,7 @@ pub fn render_interactive(
         nesting: 0,
     };
     r.render_root(value);
-    (
-        r.lines,
-        DocumentInfo {
-            code_blocks: Vec::new(),
-        },
-        r.navigable,
-    )
+    (r.lines, DocumentInfo::default(), r.navigable)
 }
 
 struct CardRenderer<'a> {
@@ -1861,14 +1850,7 @@ pub fn render_diagram(
     );
 
     if all_cards.is_empty() {
-        return (
-            Vec::new(),
-            DocumentInfo {
-                code_blocks: Vec::new(),
-            },
-            Vec::new(),
-            0,
-        );
+        return (Vec::new(), DocumentInfo::default(), Vec::new(), 0);
     }
 
     // Build id → index lookup
@@ -1907,14 +1889,7 @@ pub fn render_diagram(
     }
 
     if columns.is_empty() {
-        return (
-            Vec::new(),
-            DocumentInfo {
-                code_blocks: Vec::new(),
-            },
-            Vec::new(),
-            0,
-        );
+        return (Vec::new(), DocumentInfo::default(), Vec::new(), 0);
     }
 
     // ── Card dimensions ──
@@ -2264,14 +2239,7 @@ pub fn render_diagram(
         navigable[i].child_nav_index = child_indices[i];
     }
 
-    (
-        lines,
-        DocumentInfo {
-            code_blocks: Vec::new(),
-        },
-        navigable,
-        canvas_width,
-    )
+    (lines, DocumentInfo::default(), navigable, canvas_width)
 }
 
 #[cfg(test)]

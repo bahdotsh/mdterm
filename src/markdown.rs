@@ -15,7 +15,7 @@ use crate::highlight::{self, Marker};
 use crate::label::{self, LabelSet, Mark};
 use crate::style::{
     BLOCKQUOTE_PREFIX, BLOCKQUOTE_PREFIX_TRIMMED, CodeBlockContent, DocumentInfo, Line, LineMeta,
-    Overflow, Style, StyledSpan,
+    Overflow, Reminder, Style, StyledSpan,
 };
 use crate::theme::Theme;
 
@@ -38,8 +38,11 @@ struct Renderer<'a> {
     labels: &'a LabelSet,
     /// Labels not reached yet, in source order
     label_marks: std::iter::Peekable<std::vec::IntoIter<Mark>>,
-    /// The label the text being added is part of
-    label: Option<u8>,
+    /// The label the text being added is part of, as its index in `reminders`
+    label: Option<usize>,
+    reminders: Vec<Reminder>,
+    /// Whether text still belongs to the last of the reminders
+    reminder_open: bool,
     /// Where the source had ANSI escape sequences, and the ones not reached yet
     ansi_changes: &'a [ansi::Change],
     ansi_pending: &'a [ansi::Change],
@@ -65,8 +68,6 @@ struct Renderer<'a> {
     item_hangs: Vec<usize>,
     /// The marker of the innermost item is in `current_spans`, not flushed yet
     item_marker_pending: bool,
-    /// Whether display math was the last thing in the current paragraph.
-    after_display_math: bool,
     /// Number of list items and definitions open around the current blockquote
     blockquote_item_depth: usize,
 
@@ -143,6 +144,8 @@ impl<'a> Renderer<'a> {
             labels: &options.labels,
             label_marks: Vec::new().into_iter().peekable(),
             label: None,
+            reminders: Vec::new(),
+            reminder_open: false,
             ansi_changes: &[],
             ansi_pending: &[],
             ansi: Sgr::default(),
@@ -159,7 +162,6 @@ impl<'a> Renderer<'a> {
             list_id: 0,
             item_hangs: Vec::new(),
             item_marker_pending: false,
-            after_display_math: false,
             blockquote_item_depth: 0,
             in_definition_term: false,
             first_term: false,
@@ -383,7 +385,6 @@ impl<'a> Renderer<'a> {
             // Text after the first line of a list item (a hard break or another
             // paragraph) lines up with the text after the marker.
             let has_marker = std::mem::take(&mut self.item_marker_pending);
-            let after_math = std::mem::take(&mut self.after_display_math);
             let hang = match self.item_hangs.last() {
                 Some(&hang) if has_marker => hang,
                 _ => self.text_column(),
@@ -396,8 +397,6 @@ impl<'a> Renderer<'a> {
                 spans,
                 meta,
                 hang,
-                starts_item: has_marker,
-                resumes_paragraph: after_math && !has_marker,
                 ..Default::default()
             });
         }
@@ -410,6 +409,30 @@ impl<'a> Renderer<'a> {
             return 0;
         }
         self.item_hangs.last().copied().unwrap_or(0)
+    }
+
+    /// Whether the current line has the marker of an item and nothing else yet.
+    fn only_marker_pending(&self) -> bool {
+        let width: usize = self
+            .current_spans
+            .iter()
+            .map(|s| UnicodeWidthStr::width(s.text.as_str()))
+            .sum();
+        self.item_marker_pending && self.item_hangs.last() == Some(&width)
+    }
+
+    /// The metadata for the text of the current list item.
+    fn take_item_meta(&mut self) -> LineMeta {
+        match self.current_task_checked.take() {
+            Some(checked) => LineMeta::TaskItem {
+                list_id: self.list_id,
+                checked,
+                bracket_offset: self.current_task_bracket_pos.take().unwrap_or(0),
+            },
+            None => LineMeta::ListItem {
+                list_id: self.list_id,
+            },
+        }
     }
 
     fn push_empty_line(&mut self) {
@@ -1020,7 +1043,12 @@ impl<'a> Renderer<'a> {
                     continue;
                 };
                 self.push_text(before);
-                self.label = Some(mark.label);
+                self.label = Some(self.reminders.len());
+                self.reminders.push(Reminder {
+                    label: mark.label,
+                    text: String::new(),
+                });
+                self.reminder_open = true;
                 self.push_text(word);
                 self.label = None;
                 rest = after;
@@ -1063,9 +1091,16 @@ impl<'a> Renderer<'a> {
         }
         if self.in_metadata {
             self.metadata_content.push_str(text);
-        } else if self.in_image {
+            return;
+        }
+        if self.in_image {
             self.image_alt.push_str(text);
-        } else if self.in_table {
+            return;
+        }
+        if self.label.is_none() {
+            self.push_reminder_text(text);
+        }
+        if self.in_table {
             self.table_cell_spans.push(StyledSpan {
                 text: text.to_string(),
                 style: self.text_style(),
@@ -1079,6 +1114,15 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Adds to the text of the last label, unless its paragraph has ended.
+    fn push_reminder_text(&mut self, text: &str) {
+        if self.reminder_open
+            && let Some(reminder) = self.reminders.last_mut()
+        {
+            reminder.text.push_str(text);
+        }
+    }
+
     /// The style of text, which a link and a label add to.
     fn text_style(&self) -> Style {
         let mut style = self.current_style();
@@ -1088,7 +1132,7 @@ impl<'a> Renderer<'a> {
             style.link_url = Some(self.link_url.clone());
         }
         if let Some(label) = self.label {
-            let (fg, bg) = self.labels.colors(label, self.theme);
+            let (fg, bg) = self.labels.colors(self.reminders[label].label, self.theme);
             style.fg = Some(fg);
             style.bg = Some(bg);
             style.bold = true;
@@ -1101,8 +1145,19 @@ impl<'a> Renderer<'a> {
     fn process(&mut self, event: Event, source_range: std::ops::Range<usize>) {
         self.advance_ansi(source_range.start);
 
-        // A tight definition has no paragraph events to end the text, or the
-        // marker, in front of a block that emits its own lines
+        // A label's text ends with the block it is in, or where another starts
+        let is_inline = match &event {
+            Event::Start(tag) => is_inline_tag(&tag.to_end()),
+            Event::End(tag) => is_inline_tag(tag),
+            Event::Rule => false,
+            _ => true,
+        };
+        if !is_inline {
+            self.reminder_open = false;
+        }
+
+        // A tight definition or list item has no paragraph events to end the
+        // text in front of a block that emits its own lines
         let is_block = matches!(
             event,
             Event::Rule
@@ -1112,13 +1167,15 @@ impl<'a> Renderer<'a> {
         );
         if is_block && !self.definitions.is_empty() {
             self.flush_line();
+        } else if is_block && !self.item_hangs.is_empty() && !self.only_marker_pending() {
+            let meta = self.take_item_meta();
+            self.flush_line_with_meta(meta);
         }
 
         match event {
-            Event::Start(Tag::Paragraph) => self.after_display_math = false,
+            Event::Start(Tag::Paragraph) => {}
             Event::End(TagEnd::Paragraph) => {
                 self.flush_line();
-                self.after_display_math = false;
                 self.push_empty_line();
             }
 
@@ -1325,17 +1382,7 @@ impl<'a> Renderer<'a> {
                 );
             }
             Event::End(TagEnd::Item) => {
-                let meta = if let Some(checked) = self.current_task_checked.take() {
-                    LineMeta::TaskItem {
-                        list_id: self.list_id,
-                        checked,
-                        bracket_offset: self.current_task_bracket_pos.take().unwrap_or(0),
-                    }
-                } else {
-                    LineMeta::ListItem {
-                        list_id: self.list_id,
-                    }
-                };
+                let meta = self.take_item_meta();
                 self.flush_line_with_meta(meta);
                 self.item_hangs.pop();
                 if self.list_stack.len() <= 1 && self.item_has_nested_list {
@@ -1345,12 +1392,7 @@ impl<'a> Renderer<'a> {
 
             Event::Start(Tag::DefinitionList) => {
                 // Unless it starts right after a marker, next to which it goes
-                let width: usize = self
-                    .current_spans
-                    .iter()
-                    .map(|s| UnicodeWidthStr::width(s.text.as_str()))
-                    .sum();
-                if !self.item_marker_pending || self.item_hangs.last() != Some(&width) {
+                if !self.only_marker_pending() {
                     self.flush_line();
                 }
                 self.first_term = true;
@@ -1422,6 +1464,7 @@ impl<'a> Renderer<'a> {
                     std::mem::take(&mut self.image_alt)
                 };
                 let url = std::mem::take(&mut self.image_url);
+                self.push_reminder_text(&format!(" {alt} "));
 
                 // Flush any pending content
                 self.flush_line();
@@ -1505,6 +1548,7 @@ impl<'a> Renderer<'a> {
                 if self.heading_level.is_some() {
                     self.heading_text.push_str(&code);
                 }
+                self.push_reminder_text(&format!("`{code}`"));
                 let code_bg = self.highlight_bg().unwrap_or(self.theme.inline_code_bg);
                 let tick_style = Style {
                     fg: Some(self.theme.inline_code_tick),
@@ -1538,15 +1582,30 @@ impl<'a> Renderer<'a> {
             }
 
             // Several terms can share a definition, each on a line of its own
-            Event::SoftBreak if self.in_definition_term && !self.in_image => self.flush_line(),
+            Event::SoftBreak if self.in_definition_term && !self.in_image => {
+                self.reminder_open = false;
+                self.flush_line();
+            }
 
             Event::SoftBreak => {
+                self.push_reminder_text(" ");
                 let style = self.current_style();
                 self.push_span(" ", style);
             }
 
             Event::HardBreak => {
+                self.push_reminder_text(" ");
                 self.flush_line();
+            }
+
+            // A table cell or heading is a single line until it is wrapped
+            Event::InlineHtml(html) if is_line_break(&html) && !self.in_image => {
+                if self.in_table || self.heading_level.is_some() {
+                    self.push_text(" ");
+                } else {
+                    self.push_reminder_text(" ");
+                    self.flush_line();
+                }
             }
 
             Event::Rule => {
@@ -1607,6 +1666,7 @@ impl<'a> Renderer<'a> {
             // Math rendering
             Event::InlineMath(math) => {
                 let rendered = render_math(&math);
+                self.push_reminder_text(&rendered);
                 self.push_span(
                     &rendered,
                     Style {
@@ -1619,6 +1679,7 @@ impl<'a> Renderer<'a> {
             Event::DisplayMath(math) => {
                 self.flush_line();
                 let rendered = render_math(&math);
+                self.push_reminder_text(&format!(" {rendered} "));
                 for math_line in rendered.lines() {
                     self.push_span(
                         &format!("    {}", math_line),
@@ -1630,12 +1691,33 @@ impl<'a> Renderer<'a> {
                     self.flush_line();
                 }
                 self.push_empty_line();
-                self.after_display_math = true;
             }
 
             _ => {}
         }
     }
+}
+
+/// Whether an element is part of the text of a paragraph.
+fn is_inline_tag(tag: &TagEnd) -> bool {
+    matches!(
+        tag,
+        TagEnd::Emphasis
+            | TagEnd::Strong
+            | TagEnd::Strikethrough
+            | TagEnd::Superscript
+            | TagEnd::Subscript
+            | TagEnd::Link
+            | TagEnd::Image
+    )
+}
+
+/// Whether inline HTML is a `<br>`, with or without a slash.
+fn is_line_break(html: &str) -> bool {
+    html.strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .map(|tag| tag.trim_end_matches('/').trim_end())
+        .is_some_and(|name| name.eq_ignore_ascii_case("br"))
 }
 
 /// Column widths of a table that can be scrolled sideways.
@@ -2283,6 +2365,7 @@ pub fn render_with(
 
     let doc_info = DocumentInfo {
         code_blocks: renderer.code_blocks,
+        reminders: renderer.reminders,
     };
 
     (renderer.lines, doc_info)
@@ -2396,6 +2479,48 @@ mod tests {
     }
 
     #[test]
+    fn a_block_in_a_tight_list_item_comes_after_its_text() {
+        let texts = |lines: &[Line]| -> Vec<String> {
+            lines
+                .iter()
+                .map(|line| line.spans.iter().map(|s| s.text.as_str()).collect())
+                .collect()
+        };
+        for block in [
+            "> next",
+            "```\n  next\n  ```",
+            "# next",
+            "| next |\n  |---|",
+        ] {
+            let (lines, _) = render_test(&format!("- [ ] item\n  {block}\n- last"));
+            let lines_text = texts(&lines);
+            let at = |text: &str| lines_text.iter().position(|line| line.contains(text));
+            assert_eq!(at("item"), Some(0), "{lines_text:?}");
+            assert!(at("next") > at("item"), "{lines_text:?}");
+            assert!(at("last") > at("next"), "{lines_text:?}");
+            // The checkbox can still be toggled
+            assert!(matches!(
+                lines[0].meta,
+                LineMeta::TaskItem {
+                    bracket_offset: 2,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn br_tags_break_the_line() {
+        for br in ["<br>", "<br/>", "<BR />"] {
+            let (lines, _) = render_test(&format!("a{br}b"));
+            assert_eq!(lines[0].spans[0].text, "a");
+            assert_eq!(lines[1].spans[0].text, "b");
+        }
+        let (lines, _) = render_test("a<b>b</b>");
+        assert_eq!(lines[0].spans.len(), 2);
+    }
+
+    #[test]
     fn ansi_color_set_before_a_code_block_reaches_into_it() {
         let (lines, _) = render_test("\x1b[31mred\n\n```\ncode\n```\n");
         assert_eq!(style_of(&lines, "code").fg, ansi(1));
@@ -2435,12 +2560,12 @@ mod tests {
             labels,
             ..Default::default()
         };
-        let (lines, _) = render(input, 80, &theme, &options);
+        let (lines, info) = render(input, 80, &theme, &options);
         let mut out = String::new();
         for span in lines.iter().flat_map(|line| &line.spans) {
             match span.style.label {
                 Some(label) => {
-                    let (fg, bg) = options.labels.colors(label, &theme);
+                    let (fg, bg) = options.labels.colors(info.reminders[label].label, &theme);
                     assert_eq!((span.style.fg, span.style.bg), (Some(fg), Some(bg)));
                     out.push_str(&format!("{{{}}}", span.text));
                 }

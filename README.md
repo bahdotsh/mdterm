@@ -154,6 +154,8 @@ The directory is scanned in the background. Hidden directories (except `.github`
 | `g` / `Home` | First slide |
 | `G` / `End` | Last slide |
 
+The lists of a document (contents, links, reminders) are not available in slide mode.
+
 ## Configuration
 
 Create `~/.config/mdterm/config.toml`:
