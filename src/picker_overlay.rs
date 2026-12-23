@@ -188,7 +188,8 @@ fn take_width(chars: impl Iterator<Item = char>, width: usize) -> Vec<char> {
         .collect()
 }
 
-fn truncate_end(text: &str, width: usize) -> String {
+/// Shortens `text` to `width` columns, with an ellipsis at its end.
+pub fn truncate_end(text: &str, width: usize) -> String {
     truncate(text, width, width.saturating_sub(1))
 }
 

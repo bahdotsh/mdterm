@@ -132,7 +132,6 @@ impl LabelSet {
     }
 
     /// The word of a label, without its colon.
-    #[cfg(test)]
     pub fn word(&self, label: u8) -> &str {
         self.labels
             .get(usize::from(label))
