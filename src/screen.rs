@@ -23,7 +23,7 @@ pub const TAB_STOP: usize = 8;
 const KITTY_PLACEHOLDER: char = '\u{10EEEE}';
 
 /// Where a frame goes on the terminal.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Area {
     /// Blank columns to the left of the frame.
     pub left: u16,
@@ -38,6 +38,9 @@ pub struct Area {
 pub struct Screen {
     /// `None` if unknown, in which case the next frame is written in full.
     shown: Option<Grid>,
+    /// Where the last frame went. What is shown can't be compared to a frame
+    /// that goes elsewhere.
+    area: Option<Area>,
 }
 
 impl Screen {
@@ -49,7 +52,6 @@ impl Screen {
     /// Brings the terminal from the previous frame to `frame`, a complete
     /// drawing of an `area.cols` x `area.rows` screen that starts at column 0.
     /// `prelude` is sent as is before it, for sequences that don't affect cells.
-    /// Call `invalidate` when `area` moves.
     pub fn present(
         &mut self,
         out: &mut impl Write,
@@ -64,17 +66,15 @@ impl Screen {
             term_cols,
         } = area;
         let right = left + cols;
+        if self.area != Some(area) {
+            self.area = Some(area);
+            self.invalidate();
+        }
         let next = Grid::parse(frame, cols as usize, rows as usize);
         // Frames sent as is aren't cut at `cols`, and what is there is unknown at first.
         let clear_margins = next.is_none() || self.shown.is_none();
         let mut body = match &next {
-            Some(next) => {
-                let prev = self
-                    .shown
-                    .as_ref()
-                    .filter(|prev| (prev.cols, prev.rows) == (next.cols, next.rows));
-                next.diff(prev)?
-            }
+            Some(next) => next.diff(self.shown.as_ref())?,
             // Image escapes can't be expressed as cells: send the frame as is.
             None => frame.to_vec(),
         };
@@ -625,6 +625,26 @@ mod tests {
         let image = "\x1b[1;6H\x1b[1mhi\x1b[2;8H\x1b]1337;File=inline=1:AA\x07";
         assert!(out.contains(image), "{out:?}");
         assert!(out.contains(cleared), "{out:?}");
+    }
+
+    #[test]
+    fn frame_that_moves_is_repainted() {
+        let mut screen = Screen::default();
+        let mut present = |area: Area| {
+            let mut out = Vec::new();
+            screen.present(&mut out, b"", b"hello", area).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(present(area(5, 10, 20)).contains("\x1b[1;6Hhello"));
+        assert_eq!(present(area(5, 10, 20)), "");
+        // No columns to the right of the frame to clear.
+        let out = present(area(10, 10, 20));
+        assert!(out.contains("\x1b[1;11Hhello"), "{out:?}");
+        assert!(
+            out.contains("\x1b[1;10H\x1b[1K\x1b[2;10H\x1b[1K"),
+            "{out:?}"
+        );
+        assert!(!out.contains("\x1b[K"), "{out:?}");
     }
 
     #[test]
