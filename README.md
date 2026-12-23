@@ -114,7 +114,7 @@ mdterm README.md | less -R
 | `m` | Toggle mouse capture (hand the mouse back to the terminal) |
 | `Tab` / `Shift+Tab` | Switch between files |
 | `Ctrl+L` | Redraw the screen |
-| `h` / `?` / `F1` | Help screen |
+| `h` / `?` / `F1` | Help screen, with version and project links |
 | `q` / `Ctrl+C` | Quit |
 
 ### File Picker
@@ -192,6 +192,9 @@ Options:
       --no-color           Disable colors
   -h, --help               Print help
   -V, --version            Print version
+
+Project: https://github.com/bahdotsh/mdterm
+Issues:  https://github.com/bahdotsh/mdterm/issues
 ```
 
 ## Building
