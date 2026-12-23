@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use crossterm::{
 
 use unicode_width::UnicodeWidthStr;
 
+use crate::file_picker::{FilePickerState, listed_path, openable_path, sanitize_for_terminal};
 use crate::markdown::SyntectRes;
 use crate::style::{DocumentInfo, Line, LineMeta, StyledSpan, wrap_lines};
 use crate::theme::Theme;
@@ -25,6 +27,7 @@ use crate::theme::Theme;
 // ── Public API ──────────────────────────────────────────────────────────────
 
 pub struct ViewerOptions {
+    /// Files to view. If empty, `initial_content` came from stdin.
     pub files: Vec<String>,
     pub initial_content: String,
     pub filename: String,
@@ -32,6 +35,8 @@ pub struct ViewerOptions {
     pub slide_mode: bool,
     pub line_numbers: bool,
     pub width_override: Option<usize>,
+    /// Start with a file picker for this directory and no document.
+    pub picker_root: Option<PathBuf>,
 }
 
 pub fn run(opts: ViewerOptions) -> io::Result<()> {
@@ -97,6 +102,15 @@ pub fn run(opts: ViewerOptions) -> io::Result<()> {
             continue;
         }
 
+        // Take over files found by the picker's background scan
+        if let Some(picker) = state.file_picker.as_mut()
+            && picker.poll()
+            && state.mode == ViewMode::FilePicker
+        {
+            state.dirty = true;
+            continue;
+        }
+
         // Check for file change notifications (inotify/FSEvents/kqueue)
         if state.poll_file_changes() {
             state.dirty = true;
@@ -106,7 +120,12 @@ pub fn run(opts: ViewerOptions) -> io::Result<()> {
         let timeout = if let Some((_, t)) = &state.toast {
             // Sleep only until the toast expires
             Duration::from_secs(1).saturating_sub(t.elapsed())
-        } else if state.image_cache.has_in_flight() {
+        } else if state.image_cache.has_in_flight()
+            || state
+                .file_picker
+                .as_ref()
+                .is_some_and(FilePickerState::is_scanning)
+        {
             // Check for completions frequently while fetches are in flight
             Duration::from_millis(50)
         } else if state.fast_scrolling {
@@ -233,6 +252,7 @@ enum ViewMode {
     Toc,
     LinkPicker,
     FuzzyHeading,
+    FilePicker,
     Help,
 }
 
@@ -240,7 +260,10 @@ impl ViewMode {
     /// Modes where the user is typing free-form text; single-letter bindings
     /// like `?` or `h` must be passed through as input, not intercepted.
     fn accepts_text_input(self) -> bool {
-        matches!(self, ViewMode::Search | ViewMode::FuzzyHeading)
+        matches!(
+            self,
+            ViewMode::Search | ViewMode::FuzzyHeading | ViewMode::FilePicker
+        )
     }
 }
 
@@ -283,7 +306,12 @@ fn is_help_toggle(
 struct ViewerState {
     // File management
     files: Vec<String>,
-    current_file_idx: usize,
+    /// The document on screen, or `None` until one is picked at startup.
+    current_file_idx: Option<usize>,
+    /// Set if `files[0]` is the document read from stdin, which has no path.
+    has_stdin: bool,
+    /// The stdin document while another file is on screen.
+    stdin_content: String,
     content: String,
     filename: String,
 
@@ -316,6 +344,7 @@ struct ViewerState {
 
     // Help overlay
     help_scroll: usize,
+    help_return_mode: ViewMode,
 
     // Link picker
     link_entries: Vec<LinkEntry>,
@@ -326,6 +355,12 @@ struct ViewerState {
     fuzzy_input: String,
     fuzzy_selected: usize,
     fuzzy_scroll: usize,
+
+    // File picker
+    file_picker: Option<FilePickerState>,
+    /// The viewer was started on a directory (given or the working directory),
+    /// so `p` always returns to it.
+    file_picker_root_fixed: bool,
 
     // Slide mode
     current_slide: usize,
@@ -392,20 +427,23 @@ struct LinkEntry {
 impl ViewerState {
     fn new(opts: ViewerOptions, cols: u16, rows: u16) -> Self {
         let (file_change_tx, file_change_rx) = mpsc::channel();
-        let file_watcher = if !opts.files.is_empty() {
-            let idx = opts
-                .files
-                .iter()
-                .position(|f| *f == opts.filename)
-                .unwrap_or(0);
-            setup_file_watcher(&opts.files[idx], &file_change_tx)
+        let start_in_picker = opts.picker_root.is_some();
+        let has_stdin = opts.files.is_empty() && !start_in_picker;
+        let file_watcher = opts
+            .files
+            .first()
+            .and_then(|path| setup_file_watcher(path, &file_change_tx));
+        let files = if has_stdin {
+            vec![opts.filename.clone()]
         } else {
-            None
+            opts.files
         };
 
         ViewerState {
-            files: opts.files,
-            current_file_idx: 0,
+            files,
+            current_file_idx: (!start_in_picker).then_some(0),
+            has_stdin,
+            stdin_content: String::new(),
             content: opts.initial_content,
             filename: opts.filename,
             theme: opts.theme,
@@ -420,18 +458,20 @@ impl ViewerState {
             slide_mode: opts.slide_mode,
             line_numbers: opts.line_numbers,
             width_override: opts.width_override,
-            mode: ViewMode::Normal,
             search: SearchState::new(),
             toc_entries: Vec::new(),
             toc_selected: 0,
             toc_scroll: 0,
             help_scroll: 0,
+            help_return_mode: ViewMode::Normal,
             link_entries: Vec::new(),
             link_selected: 0,
             link_scroll: 0,
             fuzzy_input: String::new(),
             fuzzy_selected: 0,
             fuzzy_scroll: 0,
+            file_picker: opts.picker_root.map(FilePickerState::new),
+            file_picker_root_fixed: start_in_picker,
             current_slide: 0,
             slide_boundaries: Vec::new(),
             file_watcher,
@@ -448,6 +488,11 @@ impl ViewerState {
             nav_history: Vec::new(),
             json_view: None,
             cached_json: None,
+            mode: if start_in_picker {
+                ViewMode::FilePicker
+            } else {
+                ViewMode::Normal
+            },
         }
     }
 
@@ -475,6 +520,94 @@ impl ViewerState {
         box_h.saturating_sub(2).max(1)
     }
 
+    fn file_picker_visible_entries(&self) -> usize {
+        crate::picker_overlay::visible_capacity(self.viewport())
+    }
+
+    /// Path of the document on screen, if it is backed by a file.
+    fn current_path(&self) -> Option<&str> {
+        self.current_file_idx
+            .filter(|&idx| !self.is_stdin(idx))
+            .map(|idx| self.files[idx].as_str())
+    }
+
+    fn is_stdin(&self, idx: usize) -> bool {
+        self.has_stdin && idx == 0
+    }
+
+    fn open_file_picker(&mut self) {
+        // Resolve first: the parent of a bare `README.md` is an empty path.
+        let current = self
+            .current_path()
+            .and_then(|path| listed_path(Path::new(path)).ok());
+
+        let reusable = self.file_picker.as_ref().is_some_and(|picker| {
+            self.file_picker_root_fixed
+                || current
+                    .as_ref()
+                    .is_none_or(|path| path.starts_with(&picker.root))
+        });
+        if reusable && let Some(picker) = self.file_picker.as_mut() {
+            picker.clear();
+            picker.refresh();
+        } else {
+            let root = current
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            self.file_picker = Some(FilePickerState::new(root));
+        }
+        if let Some(current) = current
+            && let Some(picker) = self.file_picker.as_mut()
+        {
+            picker.select_path(&current);
+        }
+
+        reset_cursor_shape(self);
+        self.mode = ViewMode::FilePicker;
+        self.dirty = true;
+    }
+
+    /// Leaves the file picker. Nobody is waiting for its scan any more.
+    fn close_file_picker(&mut self) {
+        if let Some(picker) = self.file_picker.as_mut() {
+            picker.cancel_scan();
+        }
+        self.mode = ViewMode::Normal;
+    }
+
+    /// Opens `path`, reusing its entry in the file list if there is one, and
+    /// records the previous position for Backspace. On failure nothing changes.
+    fn open_path(&mut self, path: &Path) -> io::Result<()> {
+        let previous = self.current_file_idx.map(|idx| (idx, self.offset));
+        // Compare canonical paths to match relative and absolute spellings.
+        let canonical = path.canonicalize()?;
+        let existing = (0..self.files.len()).find(|&idx| {
+            !self.is_stdin(idx)
+                && Path::new(&self.files[idx])
+                    .canonicalize()
+                    .is_ok_and(|file| file == canonical)
+        });
+        if existing.is_none() || existing != self.current_file_idx {
+            let file = match existing {
+                Some(idx) => self.files[idx].clone(),
+                None => openable_path(&listed_path(path)?).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "path is not valid UTF-8")
+                })?,
+            };
+            let content = std::fs::read_to_string(&file)?;
+            let idx = existing.unwrap_or_else(|| {
+                self.files.push(file);
+                self.files.len() - 1
+            });
+            self.show_file(idx, content);
+        }
+        self.nav_history.extend(previous);
+        Ok(())
+    }
+
     fn max_offset(&self) -> usize {
         if self.slide_mode {
             return 0; // slides handle their own offset
@@ -491,7 +624,9 @@ impl ViewerState {
         let saved_offset = self.offset;
 
         let cw = self.content_width();
-        let (lines, doc_info) = if self.filename.ends_with(".json") {
+        // Without a document, `filename` is a directory that may end in anything.
+        let is_json = self.current_file_idx.is_some() && self.filename.ends_with(".json");
+        let (lines, doc_info) = if is_json {
             // Parse once and cache
             if self.cached_json.is_none() {
                 match serde_json::from_str(&self.content) {
@@ -765,11 +900,13 @@ impl ViewerState {
                 }
             }
         }
-        if !changed || self.files.is_empty() {
+        if !changed {
             return false;
         }
+        let Some(path) = self.current_path() else {
+            return false;
+        };
         let mut reloaded = false;
-        let path = &self.files[self.current_file_idx];
         if let Ok(new_content) = std::fs::read_to_string(path)
             && new_content != self.content
         {
@@ -789,39 +926,50 @@ impl ViewerState {
 
     /// Set up the file watcher for the current file.
     fn watch_current_file(&mut self) {
-        if self.files.is_empty() {
-            self.file_watcher = None;
-            return;
-        }
-        let path = &self.files[self.current_file_idx];
-        self.file_watcher = setup_file_watcher(path, &self.file_change_tx);
+        self.file_watcher = self
+            .current_path()
+            .and_then(|path| setup_file_watcher(path, &self.file_change_tx));
         // Drain any stale events from the previous watch
         while self.file_change_rx.try_recv().is_ok() {}
     }
 
     fn switch_file(&mut self, idx: usize) -> bool {
-        if idx >= self.files.len() || idx == self.current_file_idx {
-            return idx < self.files.len() && idx == self.current_file_idx;
+        if idx >= self.files.len() {
+            return false;
         }
-        let path = self.files[idx].clone();
-        if let Ok(c) = std::fs::read_to_string(&path) {
-            // Cancel in-flight image fetches from the previous file so their
-            // completions don't trigger spurious rebuilds on the new file.
-            self.image_cache.cancel_in_flight();
-            self.current_file_idx = idx;
-            self.filename = path.clone();
-            self.content = c;
-            self.offset = 0;
-            self.search.clear();
-            self.json_view = None;
-            self.cached_json = None;
-            self.current_slide = 0;
-            self.rebuild();
-            self.watch_current_file();
-            true
+        if self.current_file_idx == Some(idx) {
+            return true;
+        }
+        let content = if self.is_stdin(idx) {
+            std::mem::take(&mut self.stdin_content)
+        } else if let Ok(content) = std::fs::read_to_string(&self.files[idx]) {
+            content
         } else {
-            false
+            return false;
+        };
+        self.show_file(idx, content);
+        true
+    }
+
+    /// Makes `files[idx]` the document on screen.
+    fn show_file(&mut self, idx: usize, content: String) {
+        // Cancel in-flight image fetches from the previous file so their
+        // completions don't trigger spurious rebuilds on the new file.
+        self.image_cache.cancel_in_flight();
+        let previous = std::mem::replace(&mut self.content, content);
+        if self.current_file_idx.is_some_and(|idx| self.is_stdin(idx)) {
+            // Stdin cannot be read again, so keep it for the way back.
+            self.stdin_content = previous;
         }
+        self.current_file_idx = Some(idx);
+        self.filename = self.files[idx].clone();
+        self.offset = 0;
+        self.search.clear();
+        self.json_view = None;
+        self.cached_json = None;
+        self.current_slide = 0;
+        self.rebuild();
+        self.watch_current_file();
     }
 
     fn heading_lines(&self) -> Vec<usize> {
@@ -885,9 +1033,8 @@ impl ViewerState {
             .replace_range(bracket_offset..bracket_offset + 3, replacement);
 
         // Write back to file if sourced from a file.
-        let path = &self.files[self.current_file_idx];
-        if !path.is_empty()
-            && std::path::Path::new(path).exists()
+        if let Some(path) = self.current_path()
+            && Path::new(path).exists()
             && std::fs::write(path, &self.content).is_err()
         {
             self.content
@@ -990,6 +1137,19 @@ impl ViewerState {
 
 // ── Event handling ──────────────────────────────────────────────────────────
 
+fn open_help(state: &mut ViewerState) {
+    reset_cursor_shape(state);
+    state.help_scroll = 0;
+    state.help_return_mode = state.mode;
+    state.mode = ViewMode::Help;
+    state.dirty = true;
+}
+
+fn close_help(state: &mut ViewerState) {
+    state.mode = state.help_return_mode;
+    state.dirty = true;
+}
+
 fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
     match ev {
         Event::Key(ke) if ke.kind == KeyEventKind::Press => {
@@ -1004,13 +1164,10 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                 json_nav_active(state),
             ) {
                 if state.mode == ViewMode::Help {
-                    state.mode = ViewMode::Normal;
+                    close_help(state);
                 } else {
-                    reset_cursor_shape(state);
-                    state.help_scroll = 0;
-                    state.mode = ViewMode::Help;
+                    open_help(state);
                 }
-                state.dirty = true;
                 return false;
             }
             if state.mode == ViewMode::Help {
@@ -1018,7 +1175,7 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                 let prev_mode = state.mode;
                 match ke.code {
                     KeyCode::Esc | KeyCode::Char('q') => {
-                        state.mode = ViewMode::Normal;
+                        close_help(state);
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         let total = help_total_rows();
@@ -1100,6 +1257,10 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                         state.dirty = true;
                     }
                 }
+                ViewMode::FilePicker => {
+                    state.dirty = true;
+                    return handle_file_picker(state, ke.code, ke.modifiers);
+                }
                 ViewMode::Help => {}
             }
         }
@@ -1110,6 +1271,7 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                 let prev_help = state.help_scroll;
                 let prev_toc = (state.toc_selected, state.toc_scroll);
                 let prev_fuzzy = (state.fuzzy_selected, state.fuzzy_scroll);
+                let prev_picker = state.file_picker.as_ref().map(|p| (p.selected, p.scroll));
                 match state.mode {
                     ViewMode::Help => {
                         let total = help_total_rows();
@@ -1126,6 +1288,9 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                     ViewMode::FuzzyHeading => {
                         handle_fuzzy(state, KeyCode::Down, KeyModifiers::empty());
                     }
+                    ViewMode::FilePicker => {
+                        handle_file_picker(state, KeyCode::Down, KeyModifiers::empty());
+                    }
                     _ if state.slide_mode => {
                         if state.current_slide + 1 < state.slide_boundaries.len() {
                             state.current_slide += 1;
@@ -1141,6 +1306,7 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                     || state.help_scroll != prev_help
                     || (state.toc_selected, state.toc_scroll) != prev_toc
                     || (state.fuzzy_selected, state.fuzzy_scroll) != prev_fuzzy
+                    || state.file_picker.as_ref().map(|p| (p.selected, p.scroll)) != prev_picker
                 {
                     state.dirty = true;
                 }
@@ -1151,6 +1317,7 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                 let prev_help = state.help_scroll;
                 let prev_toc = (state.toc_selected, state.toc_scroll);
                 let prev_fuzzy = (state.fuzzy_selected, state.fuzzy_scroll);
+                let prev_picker = state.file_picker.as_ref().map(|p| (p.selected, p.scroll));
                 match state.mode {
                     ViewMode::Help => {
                         state.help_scroll = state.help_scroll.saturating_sub(3);
@@ -1160,6 +1327,9 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                     }
                     ViewMode::FuzzyHeading => {
                         handle_fuzzy(state, KeyCode::Up, KeyModifiers::empty());
+                    }
+                    ViewMode::FilePicker => {
+                        handle_file_picker(state, KeyCode::Up, KeyModifiers::empty());
                     }
                     _ if state.slide_mode => {
                         state.current_slide = state.current_slide.saturating_sub(1);
@@ -1173,6 +1343,7 @@ fn handle_event(state: &mut ViewerState, ev: Event) -> bool {
                     || state.help_scroll != prev_help
                     || (state.toc_selected, state.toc_scroll) != prev_toc
                     || (state.fuzzy_selected, state.fuzzy_scroll) != prev_fuzzy
+                    || state.file_picker.as_ref().map(|p| (p.selected, p.scroll)) != prev_picker
                 {
                     state.dirty = true;
                 }
@@ -1717,6 +1888,11 @@ fn handle_normal(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) -> 
             state.mode = ViewMode::FuzzyHeading;
         }
 
+        // File picker
+        KeyCode::Char('p') => {
+            state.open_file_picker();
+        }
+
         // Copy full document
         KeyCode::Char('Y') => {
             let text = state.full_text();
@@ -1751,15 +1927,17 @@ fn handle_normal(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) -> 
 
         // File switching
         KeyCode::Tab if state.files.len() > 1 => {
-            let next = (state.current_file_idx + 1) % state.files.len();
+            let next = state
+                .current_file_idx
+                .map_or(0, |idx| (idx + 1) % state.files.len());
             state.switch_file(next);
         }
         KeyCode::BackTab if state.files.len() > 1 => {
-            let prev = if state.current_file_idx == 0 {
-                state.files.len() - 1
-            } else {
-                state.current_file_idx - 1
-            };
+            let prev = state
+                .current_file_idx
+                .filter(|&idx| idx > 0)
+                .unwrap_or(state.files.len())
+                - 1;
             state.switch_file(prev);
         }
         KeyCode::Backspace => {
@@ -1831,6 +2009,9 @@ fn handle_slide_keys(state: &mut ViewerState, code: KeyCode) -> bool {
         KeyCode::Char('t') => {
             state.theme = state.theme.toggle();
             state.rebuild();
+        }
+        KeyCode::Char('p') => {
+            state.open_file_picker();
         }
         _ => {}
     }
@@ -1947,28 +2128,13 @@ fn dispatch_link(state: &mut ViewerState, url: &str) {
         navigate_to_anchor(state, anchor);
     } else if let Some(resolved) = resolve_local_link(state, url) {
         let (path, anchor) = resolved;
-        let prev_file_idx = state.current_file_idx;
-        let prev_offset = state.offset;
-        // Find existing entry by canonicalizing both sides to handle relative vs absolute paths
-        let existing_idx = state.files.iter().position(|f| {
-            std::path::Path::new(f)
-                .canonicalize()
-                .ok()
-                .is_some_and(|c| c == std::path::Path::new(&path))
-        });
-        let target_idx = existing_idx.unwrap_or_else(|| {
-            state.files.push(path.clone());
-            state.files.len() - 1
-        });
-        let switched = state.switch_file(target_idx);
-        if switched {
-            // Save previous position only after confirming the switch succeeded
-            state.nav_history.push((prev_file_idx, prev_offset));
-            if let Some(anchor) = anchor {
-                navigate_to_anchor(state, &anchor);
+        match state.open_path(Path::new(&path)) {
+            Ok(()) => {
+                if let Some(anchor) = anchor {
+                    navigate_to_anchor(state, &anchor);
+                }
             }
-        } else {
-            state.set_toast(format!("Failed to open: {}", url));
+            Err(e) => state.set_toast(format!("Failed to open {}: {}", url, e)),
         }
     } else {
         state.set_toast(format!("Blocked: unsupported URL scheme in '{}'", url));
@@ -2165,6 +2331,50 @@ fn fuzzy_filter(entries: &[TocEntry], query: &str) -> Vec<TocEntry> {
         .filter(|e| e.text.to_lowercase().contains(&q))
         .cloned()
         .collect()
+}
+
+/// Handles a key in the file picker. Returns true to quit.
+///
+/// Every plain character is search input, so commands need a modifier or a
+/// non-character key.
+fn handle_file_picker(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) -> bool {
+    let page = state.file_picker_visible_entries();
+    let ctrl = mods.contains(KeyModifiers::CONTROL);
+    let Some(picker) = state.file_picker.as_mut() else {
+        state.mode = ViewMode::Normal;
+        return false;
+    };
+
+    match code {
+        KeyCode::Esc => {
+            if state.current_file_idx.is_none() {
+                return true;
+            }
+            state.close_file_picker();
+        }
+        KeyCode::Enter => match picker.selected_path() {
+            Some(path) => match state.open_path(&path) {
+                Ok(()) => state.close_file_picker(),
+                Err(e) => state.set_toast(format!("Failed to open: {e}")),
+            },
+            None => state.set_toast("No file selected"),
+        },
+        KeyCode::Down => picker.move_down(1),
+        KeyCode::Up => picker.move_up(1),
+        KeyCode::Char('n') if ctrl => picker.move_down(1),
+        KeyCode::Char('p') if ctrl => picker.move_up(1),
+        KeyCode::PageDown => picker.move_down(page),
+        KeyCode::PageUp => picker.move_up(page),
+        KeyCode::Home => picker.move_home(),
+        KeyCode::End => picker.move_end(),
+        KeyCode::F(5) => picker.refresh(),
+        KeyCode::Backspace => picker.backspace(),
+        KeyCode::Char('u') if ctrl => picker.clear(),
+        // AltGr is reported as Ctrl+Alt on Windows and types a character.
+        KeyCode::Char(c) if ctrl == mods.contains(KeyModifiers::ALT) => picker.push(c),
+        _ => {}
+    }
+    false
 }
 
 // ── Search state ────────────────────────────────────────────────────────────
@@ -2489,15 +2699,12 @@ fn render_frame(stdout: &mut io::Stdout, state: &mut ViewerState) -> io::Result<
     };
 
     // Title
-    let file_label = if state.files.len() > 1 {
-        format!(
-            " {} [{}/{}] ",
-            state.filename,
-            state.current_file_idx + 1,
-            state.files.len()
-        )
-    } else {
-        format!(" {} ", state.filename)
+    let title = sanitize_for_terminal(&state.filename);
+    let file_label = match state.current_file_idx {
+        Some(idx) if state.files.len() > 1 => {
+            format!(" {} [{}/{}] ", title, idx + 1, state.files.len())
+        }
+        _ => format!(" {} ", title),
     };
     let file_label_len = file_label.chars().count();
     let top_fill = width.saturating_sub(3 + file_label_len);
@@ -2759,6 +2966,21 @@ fn render_frame(stdout: &mut io::Stdout, state: &mut ViewerState) -> io::Result<
         ViewMode::Toc => render_toc_overlay(stdout, state)?,
         ViewMode::LinkPicker => render_link_picker_overlay(stdout, state)?,
         ViewMode::FuzzyHeading => render_fuzzy_overlay(stdout, state)?,
+        ViewMode::FilePicker => {
+            let visible = state.file_picker_visible_entries();
+            let viewport = state.viewport();
+            if let Some(picker) = state.file_picker.as_mut() {
+                picker.keep_selection_visible(visible);
+                crate::picker_overlay::render(
+                    stdout,
+                    picker,
+                    &state.theme,
+                    state.cols as usize,
+                    viewport,
+                    state.current_file_idx.is_some(),
+                )?;
+            }
+        }
         ViewMode::Help => render_help_overlay(stdout, state)?,
         _ => {}
     }
@@ -2776,6 +2998,51 @@ fn render_status_bar(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result
     let width = state.cols as usize;
     let viewport = state.viewport();
     let theme = &state.theme;
+
+    if state.mode == ViewMode::FilePicker {
+        let count_label = state
+            .file_picker
+            .as_ref()
+            .map(|picker| {
+                format!(
+                    " {}/{} ",
+                    picker.match_count(),
+                    crate::picker_overlay::total_label(picker)
+                )
+            })
+            .unwrap_or_default();
+        let count_len = count_label.chars().count();
+        let hint = crate::picker_overlay::hint(state.current_file_idx.is_some());
+        let hint_len = hint.chars().count();
+        let needed = 4 + hint_len + count_len;
+        let (show_hint, fill) = if width > needed {
+            (true, width - needed)
+        } else {
+            (false, width.saturating_sub(4 + count_len))
+        };
+
+        queue!(
+            stdout,
+            MoveTo(0, (viewport + 1) as u16),
+            SetBackgroundColor(theme.bg),
+            SetForegroundColor(theme.border),
+            Print("╰─"),
+        )?;
+        if show_hint {
+            queue!(stdout, SetForegroundColor(theme.help_hint), Print(hint))?;
+        }
+        queue!(
+            stdout,
+            SetForegroundColor(theme.border),
+            Print("─".repeat(fill)),
+            SetForegroundColor(theme.position),
+            Print(&count_label),
+            SetForegroundColor(theme.border),
+            Print("─╯"),
+            SetAttribute(Attribute::Reset),
+        )?;
+        return Ok(());
+    }
 
     if state.slide_mode {
         let num_slides = state.slide_boundaries.len().max(1);
@@ -2958,7 +3225,7 @@ fn render_status_bar(stdout: &mut io::Stdout, state: &ViewerState) -> io::Result
     };
     let loading_len = loading_label.chars().count();
 
-    let hint = " / search · o toc · f links · t theme · ? help ";
+    let hint = " / search · p files · o toc · f links · t theme · ? help ";
     let hint_len = hint.chars().count();
     let needed = 4 + hint_len + loading_len + pos_len;
     let (show_hint, fill) = if width > needed {
@@ -3620,6 +3887,7 @@ pub(crate) fn help_sections() -> &'static [HelpSection] {
                 ("o", "Table of contents"),
                 ("f", "Link picker (open URLs)"),
                 (":", "Fuzzy heading jump"),
+                ("p", "File picker"),
                 ("h / ? / F1", "This help screen"),
             ],
         },
@@ -4009,6 +4277,7 @@ mod tests {
         ViewMode::Toc,
         ViewMode::LinkPicker,
         ViewMode::FuzzyHeading,
+        ViewMode::FilePicker,
         ViewMode::Help,
     ];
 
@@ -4252,6 +4521,7 @@ mod tests {
             slide_mode: false,
             line_numbers: false,
             width_override: None,
+            picker_root: None,
         };
         let mut state = ViewerState::new(opts, 80, 24);
         state.wrapped = lines;
@@ -4349,5 +4619,240 @@ mod tests {
         assert_eq!(state.link_at_position(1, 2 + 2), None); // space
         assert_eq!(state.link_at_position(1, 2 + 3), Some("https://b.com"));
         assert_eq!(state.link_at_position(1, 2 + 4), Some("https://b.com"));
+    }
+
+    // ── File list and picker tests ─────────────────────────────────────────
+
+    use crate::file_picker::TestTree;
+
+    fn make_state(files: &[PathBuf], content: &str, picker_root: Option<PathBuf>) -> ViewerState {
+        let files: Vec<String> = files
+            .iter()
+            .map(|file| file.to_str().unwrap().to_string())
+            .collect();
+        let mut state = ViewerState::new(
+            ViewerOptions {
+                filename: files.first().cloned().unwrap_or("<stdin>".to_string()),
+                files,
+                initial_content: content.to_string(),
+                theme: crate::theme::Theme::dark(),
+                slide_mode: false,
+                line_numbers: false,
+                width_override: None,
+                picker_root,
+            },
+            80,
+            24,
+        );
+        state.rebuild();
+        if let Some(picker) = state.file_picker.as_mut() {
+            picker.wait_for_scan();
+        }
+        state
+    }
+
+    fn press(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) -> bool {
+        let quit = handle_event(state, Event::Key(event::KeyEvent::new(code, mods)));
+        if let Some(picker) = state.file_picker.as_mut() {
+            picker.wait_for_scan();
+        }
+        quit
+    }
+
+    fn key(state: &mut ViewerState, code: KeyCode) -> bool {
+        press(state, code, KeyModifiers::NONE)
+    }
+
+    fn type_text(state: &mut ViewerState, text: &str) {
+        for c in text.chars() {
+            assert!(!key(state, KeyCode::Char(c)), "{c:?} quit the viewer");
+            assert_eq!(state.mode, ViewMode::FilePicker, "{c:?} left the picker");
+        }
+    }
+
+    #[test]
+    fn picker_accepts_every_letter_as_search_input() {
+        let tree = TestTree::new(&["a.md", "faq/pipeline.md"]);
+        let mut state = make_state(&[], "", Some(tree.0.clone()));
+        type_text(&mut state, "qpipe?hj");
+        assert_eq!(state.file_picker.as_ref().unwrap().input, "qpipe?hj");
+        press(&mut state, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        type_text(&mut state, "qpipe");
+        assert!(!key(&mut state, KeyCode::Enter));
+        assert_eq!(state.mode, ViewMode::Normal);
+        assert_eq!(state.content, "faq/pipeline.md");
+        assert_eq!(state.current_file_idx, Some(0));
+    }
+
+    #[test]
+    fn picker_esc_quits_only_without_a_document() {
+        let tree = TestTree::new(&["a.md"]);
+        let mut state = make_state(&[], "", Some(tree.0.clone()));
+        assert!(key(&mut state, KeyCode::Esc));
+
+        key(&mut state, KeyCode::Enter);
+        key(&mut state, KeyCode::Char('p'));
+        assert_eq!(state.mode, ViewMode::FilePicker);
+        assert!(!key(&mut state, KeyCode::Esc));
+        assert_eq!(state.mode, ViewMode::Normal);
+    }
+
+    #[test]
+    fn help_returns_to_the_startup_picker() {
+        let tree = TestTree::new(&["a.md"]);
+        let mut state = make_state(&[], "", Some(tree.0.clone()));
+        key(&mut state, KeyCode::F(1));
+        assert_eq!(state.mode, ViewMode::Help);
+        assert!(!key(&mut state, KeyCode::Esc));
+        assert_eq!(state.mode, ViewMode::FilePicker);
+    }
+
+    #[test]
+    fn picker_opens_for_a_bare_relative_file_name() {
+        // Tests run in the package root. Only the root matters here, so do not
+        // wait for a scan of the whole repository.
+        let mut state = make_state(&[PathBuf::from("Cargo.toml")], "", None);
+        state.open_file_picker();
+        assert_eq!(
+            state.file_picker.as_ref().unwrap().root,
+            Path::new(".").canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn leaving_the_picker_stops_its_scan() {
+        let tree = TestTree::new(&["a.md"]);
+        let mut state = make_state(&[tree.0.join("a.md")], "a.md", None);
+        for code in [KeyCode::Esc, KeyCode::Enter] {
+            key(&mut state, KeyCode::Char('p'));
+            // Not polled, so the scan counts as running until it is dropped.
+            state.file_picker.as_mut().unwrap().refresh();
+            handle_event(
+                &mut state,
+                Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE)),
+            );
+            assert_eq!(state.mode, ViewMode::Normal);
+            assert!(!state.file_picker.as_ref().unwrap().is_scanning());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picker_finds_a_file_opened_through_a_symlink() {
+        let tree = TestTree::new(&["docs/a.md", "other/real.md"]);
+        let link = tree.0.join("docs/link.md");
+        std::os::unix::fs::symlink(tree.0.join("other/real.md"), &link).unwrap();
+        let mut state = make_state(&[tree.0.join("docs/a.md")], "", None);
+        state.open_path(&link).unwrap();
+        assert_eq!(state.content, "other/real.md");
+        key(&mut state, KeyCode::Char('p'));
+        let picker = state.file_picker.as_ref().unwrap();
+        assert_eq!(picker.root, tree.0.join("docs"));
+        assert_eq!(picker.selected_path(), Some(link));
+    }
+
+    // macOS file systems refuse such names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opening_a_non_utf8_path_says_why_it_failed() {
+        use std::os::unix::ffi::OsStrExt;
+        let tree = TestTree::new(&[]);
+        let name = std::ffi::OsStr::from_bytes(b"\xff.md");
+        std::fs::write(tree.0.join(name), "").unwrap();
+        let mut state = make_state(&[], "", Some(tree.0.clone()));
+        key(&mut state, KeyCode::Enter);
+        assert_eq!(state.mode, ViewMode::FilePicker);
+        assert!(state.toast.as_ref().unwrap().0.contains("not valid UTF-8"));
+    }
+
+    #[test]
+    fn directory_named_like_a_json_file_is_not_parsed() {
+        let tree = TestTree::new(&["data.json/a.md"]);
+        let root = tree.0.join("data.json");
+        let mut state = make_state(&[], "", Some(root.clone()));
+        state.filename = root.to_str().unwrap().to_string();
+        state.rebuild();
+        assert!(state.toast.is_none());
+        assert!(state.json_view.is_none());
+    }
+
+    #[test]
+    fn picker_follows_the_document_out_of_an_implicit_root() {
+        let tree = TestTree::new(&["docs/a.md", "docs/sub/b.md", "other/c.md"]);
+        let mut state = make_state(&[tree.0.join("docs/a.md")], "", None);
+        let root = |state: &ViewerState| state.file_picker.as_ref().unwrap().root.clone();
+        key(&mut state, KeyCode::Char('p'));
+        assert_eq!(root(&state), tree.0.join("docs"));
+
+        state.open_path(&tree.0.join("docs/sub/b.md")).unwrap();
+        state.open_file_picker();
+        assert_eq!(root(&state), tree.0.join("docs"));
+
+        state.open_path(&tree.0.join("other/c.md")).unwrap();
+        state.open_file_picker();
+        assert_eq!(root(&state), tree.0.join("other"));
+
+        // A directory from the command line stays.
+        let mut state = make_state(&[], "", Some(tree.0.join("docs")));
+        state.open_path(&tree.0.join("other/c.md")).unwrap();
+        state.open_file_picker();
+        assert_eq!(root(&state), tree.0.join("docs"));
+    }
+
+    #[test]
+    fn failed_open_changes_nothing() {
+        let tree = TestTree::new(&["a.md", "bad.md"]);
+        std::fs::write(tree.0.join("bad.md"), b"\xff\xfe").unwrap();
+        let mut state = make_state(&[tree.0.join("a.md")], "a.md", None);
+        assert!(state.open_path(&tree.0.join("bad.md")).is_err());
+        assert!(state.open_path(&tree.0.join("missing.md")).is_err());
+        assert_eq!(state.files.len(), 1);
+        assert_eq!(state.current_file_idx, Some(0));
+        assert_eq!(state.content, "a.md");
+        assert!(state.nav_history.is_empty());
+    }
+
+    #[test]
+    fn backspace_returns_from_a_picked_file() {
+        let tree = TestTree::new(&["a.md", "b.md"]);
+        let mut state = make_state(&[tree.0.join("a.md")], "a.md", None);
+        key(&mut state, KeyCode::Char('p'));
+        type_text(&mut state, "b.md");
+        key(&mut state, KeyCode::Enter);
+        assert_eq!(state.content, "b.md");
+        key(&mut state, KeyCode::Backspace);
+        assert_eq!(state.content, "a.md");
+    }
+
+    #[test]
+    fn stdin_document_survives_opening_a_file() {
+        let tree = TestTree::new(&["a.md"]);
+        let mut state = make_state(&[], "- [ ] from stdin", None);
+        // No file to write to, so this only changes the document in memory.
+        state.toggle_task(2, false);
+        state.open_path(&tree.0.join("a.md")).unwrap();
+        assert_eq!(state.content, "a.md");
+        key(&mut state, KeyCode::Backspace);
+        assert_eq!(state.content, "- [x] from stdin");
+        assert_eq!(state.filename, "<stdin>");
+        key(&mut state, KeyCode::Tab);
+        assert_eq!(state.content, "a.md");
+        key(&mut state, KeyCode::BackTab);
+        assert_eq!(state.content, "- [x] from stdin");
+    }
+
+    #[test]
+    fn switch_file_checks_bounds_and_wraps() {
+        let tree = TestTree::new(&["a.md", "b.md"]);
+        let files = [tree.0.join("a.md"), tree.0.join("b.md")];
+        let mut state = make_state(&files, "unsaved", None);
+        assert!(!state.switch_file(2));
+        // Already on screen: not read again.
+        assert!(state.switch_file(0));
+        assert_eq!(state.content, "unsaved");
+        key(&mut state, KeyCode::BackTab);
+        assert_eq!(state.current_file_idx, Some(1));
+        key(&mut state, KeyCode::Tab);
+        assert_eq!(state.current_file_idx, Some(0));
     }
 }
