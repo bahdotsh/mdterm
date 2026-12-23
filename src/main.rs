@@ -169,7 +169,7 @@ fn main() {
             slide_mode: cli.slides,
             line_numbers,
             width_override: if width > 0 { Some(width) } else { None },
-            center: cli.center || (config.center && !cli.no_center),
+            center: cli.centered(&config),
             keys,
             picker_root,
         };
@@ -250,9 +250,33 @@ fn current_dir_or_exit() -> PathBuf {
     })
 }
 
+impl Cli {
+    /// Whether to center the view. The flags override the config file.
+    fn centered(&self, config: &config::Config) -> bool {
+        self.center || (config.center && !self.no_center)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn center_flags_override_the_config() {
+        for (args, center, expected) in [
+            (&["mdterm"][..], false, false),
+            (&["mdterm"], true, true),
+            (&["mdterm", "--center"], false, true),
+            (&["mdterm", "--no-center"], true, false),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let config = config::Config {
+                center,
+                ..Default::default()
+            };
+            assert_eq!(cli.centered(&config), expected, "{args:?} {center}");
+        }
+    }
 
     #[test]
     fn last_center_flag_wins() {
