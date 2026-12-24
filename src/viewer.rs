@@ -494,9 +494,13 @@ struct ViewerState {
     // Changes since the file was opened
     /// The content that the document is compared with after a reload.
     baseline: String,
+    /// Which lines of the baseline could be seen. Set by the first reload that
+    /// follows it.
+    baseline_shown: Vec<bool>,
     changes: Vec<Change>,
     change_marks: diff::Marks,
-    /// Index into `change_marks.starts` of the change last jumped to.
+    /// Index into `change_marks.starts` of the change last jumped to. Not used
+    /// in slide mode.
     current_change: Option<usize>,
 
     // Display
@@ -711,6 +715,7 @@ impl ViewerState {
             has_stdin,
             stdin_content: String::new(),
             baseline: opts.initial_content.clone(),
+            baseline_shown: Vec::new(),
             changes: Vec::new(),
             change_marks: diff::Marks::default(),
             current_change: None,
@@ -1384,11 +1389,19 @@ impl ViewerState {
 
     /// Shows the new content of the current file and marks what changed.
     fn reload(&mut self, content: String) {
+        if self.changes.is_empty() {
+            // The lines on screen are still those of the baseline
+            self.baseline_shown = diff::shown_lines(&self.wrapped);
+        }
         self.content = content;
         self.cached_json = None;
         self.update_changes();
         self.rebuild();
         self.set_toast(match self.change_marks.starts.len() {
+            // There is no line left to put a mark on
+            0 if self.changes.iter().any(Change::had_text) => {
+                "File reloaded · all text was deleted".to_string()
+            }
             0 => "File reloaded".to_string(),
             1 => "File reloaded · 1 change".to_string(),
             n => format!("File reloaded · {n} changes"),
@@ -1454,7 +1467,7 @@ impl ViewerState {
             // Its lines have no source, so nothing could be marked
             Vec::new()
         } else {
-            diff::changes(&self.baseline, &self.content)
+            diff::changes(&self.baseline, &self.content, &self.baseline_shown)
         };
         self.current_change = None;
     }
@@ -1475,13 +1488,12 @@ impl ViewerState {
             self.set_toast("No changes are marked");
             return;
         }
+        if self.slide_mode {
+            self.jump_to_changed_slide(forward);
+            return;
+        }
         // Go on from the last one, unless it was scrolled out of view
-        let screen = if self.slide_mode {
-            let (start, end) = self.visible_line_window();
-            start..end
-        } else {
-            self.offset..self.offset + self.viewport()
-        };
+        let screen = self.offset..self.offset + self.viewport();
         let current = self
             .current_change
             .filter(|&i| starts.get(i).is_some_and(|line| screen.contains(line)));
@@ -1494,17 +1506,38 @@ impl ViewerState {
         } % count;
         let line = starts[target];
         self.current_change = Some(target);
-        if self.slide_mode {
-            let slide = self
-                .slide_boundaries
-                .partition_point(|&start| start <= line);
-            self.go_to_slide(slide.saturating_sub(1));
-        } else {
-            // Leave some lines above it for context
-            let offset = line.saturating_sub(self.viewport() / 4);
-            self.scroll_to(offset.min(self.max_offset()));
-        }
+        // Leave some lines above it for context
+        let offset = line.saturating_sub(self.viewport() / 4);
+        self.scroll_to(offset.min(self.max_offset()));
         self.set_toast(format!("Change {}/{count}", target + 1));
+    }
+
+    /// Goes to the next or previous slide with a change, going around at the
+    /// ends. Slides don't scroll, so there is nothing to jump to within one.
+    fn jump_to_changed_slide(&mut self, forward: bool) {
+        let boundaries = &self.slide_boundaries;
+        let mut slides: Vec<usize> = self
+            .change_marks
+            .starts
+            .iter()
+            .map(|&line| {
+                boundaries
+                    .partition_point(|&start| start <= line)
+                    .saturating_sub(1)
+            })
+            .collect();
+        slides.dedup();
+        let count = slides.len();
+        if count == 0 {
+            return;
+        }
+        let target = if forward {
+            slides.partition_point(|&slide| slide <= self.current_slide)
+        } else {
+            slides.partition_point(|&slide| slide < self.current_slide) + count - 1
+        } % count;
+        self.go_to_slide(slides[target]);
+        self.set_toast(format!("Changed slide {}/{count}", target + 1));
     }
 
     /// Repeats a checkbox toggle at `offset` of the content in the baseline, as
@@ -8292,6 +8325,49 @@ mod tests {
     }
 
     #[test]
+    fn changes_of_text_that_is_not_shown_are_not_marked() {
+        for (old, new) in [
+            ("one\n\n<!-- a -->\n\ntwo\n", "one\n\n<!-- b -->\n\ntwo\n"),
+            ("one\n\n<!-- a -->\n\ntwo\n", "one\n\ntwo\n"),
+            (
+                "[a][r]\n\ntwo\n\n[r]: x.md\n",
+                "[a][r]\n\ntwo\n\n[r]: y.md\n",
+            ),
+            ("one  \n\ntwo\n", "one\n\ntwo\n"),
+        ] {
+            let mut state = make_state(&[], old, None);
+            state.reload(new.to_string());
+            assert_eq!(toast(&state), "File reloaded", "{old:?}");
+            state.toast = None;
+            assert!(marked_rows(&mut state).is_empty(), "{old:?}");
+        }
+
+        // Text that was replaced by a comment is gone, also after another reload
+        let mut state = make_state(&[], "one\n\nold\n\ntwo\n", None);
+        for comment in ["a", "b"] {
+            state.reload(format!("one\n\n<!-- {comment} -->\n\ntwo\n"));
+            state.toast = None;
+            assert_eq!(marked_rows(&mut state), ["╿ two"]);
+        }
+        // From here on, the comment is what it was before
+        key(&mut state, KeyCode::Char('x'));
+        state.reload("one\n\n<!-- c -->\n\ntwo\n".to_string());
+        assert_eq!(toast(&state), "File reloaded");
+    }
+
+    #[test]
+    fn deleting_everything_is_told() {
+        let mut state = make_state(&[], "one\n\ntwo\n", None);
+        state.reload(String::new());
+        assert_eq!(toast(&state), "File reloaded · all text was deleted");
+        // An editor may empty the file before it writes the new content
+        state.reload("one\n\nTWO\n".to_string());
+        assert_eq!(toast(&state), "File reloaded · 1 change");
+        state.toast = None;
+        assert_eq!(marked_rows(&mut state), ["┃ TWO"]);
+    }
+
+    #[test]
     fn marks_follow_a_resize() {
         let mut state = make_state(&[], "one\n\ntwo\n", None);
         state.reload(format!("one\n\n{}\n\ntwo\n", "word ".repeat(30)));
@@ -8391,15 +8467,21 @@ mod tests {
 
     #[test]
     fn change_keys_work_in_slide_mode() {
-        let old = "# one\n\na\n\n---\n\n# two\n\nb\n\n---\n\n# three\n\nc\n\nd\n";
+        // The last slide has two changes, which are one stop
+        let old = "# one\n\na\n\n---\n\n# two\n\nb\n\n---\n\n# three\n\nc\n\nd\n\ne\n";
         let mut state = make_state(&[], old, None);
         state.slide_mode = true;
         state.rebuild();
-        state.reload(old.replace("\na\n", "\nA\n").replace("\nd\n", "\nD\n"));
+        state.reload(
+            old.replace("\na\n", "\nA\n")
+                .replace("\nc\n", "\nC\n")
+                .replace("\ne\n", "\nE\n"),
+        );
+        assert_eq!(state.change_marks.starts.len(), 3);
         state.go_to_slide(1);
         for (c, change, slide) in [('}', 2, 2), ('}', 1, 0), ('{', 2, 2), ('{', 1, 0)] {
             key(&mut state, KeyCode::Char(c));
-            assert_eq!(toast(&state), format!("Change {change}/2"));
+            assert_eq!(toast(&state), format!("Changed slide {change}/2"));
             assert_eq!(state.current_slide, slide);
         }
         // After changing the slide it goes on from there

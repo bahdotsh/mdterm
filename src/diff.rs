@@ -17,9 +17,15 @@ pub struct Change {
     old: Range<usize>,
     /// Empty if lines were only deleted, which were then in front of its start.
     new: Range<usize>,
-    /// Whether any of the old lines had text, so that it's worth telling that
-    /// they are gone.
+    /// Whether any of the old lines had text on screen, so that it's worth
+    /// telling that they are gone.
     had_text: bool,
+}
+
+impl Change {
+    pub fn had_text(&self) -> bool {
+        self.had_text
+    }
 }
 
 /// How a rendered line is marked.
@@ -46,12 +52,48 @@ impl Marks {
     }
 }
 
+/// Whether each source line is shown by one of the rendered `lines`. Comments and
+/// link definitions are not, for example. Lines past the end aren't either.
+pub fn shown_lines(lines: &[Line]) -> Vec<bool> {
+    let mut shown = Vec::new();
+    for source in lines.iter().filter_map(|line| line.source.clone()) {
+        if shown.len() < source.end {
+            shown.resize(source.end, false);
+        }
+        shown[source].fill(true);
+    }
+    shown
+}
+
+/// The lines of `text` without what makes no difference on screen: the line
+/// ending and the whitespace in front of it, except for the two spaces of a hard
+/// line break.
+fn comparable_lines(text: &str) -> Vec<&str> {
+    let mut lines = text.lines().peekable();
+    let mut result = Vec::new();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_end_matches([' ', '\t']);
+        let is_break = !trimmed.is_empty()
+            && line.ends_with("  ")
+            && lines.peek().is_some_and(|next| !next.trim().is_empty());
+        result.push(if is_break {
+            &line[..trimmed.len() + 2]
+        } else {
+            trimmed
+        });
+    }
+    result
+}
+
 /// The changes from `old` to `new`, in order. Two changes never touch.
-pub fn changes(old: &str, new: &str) -> Vec<Change> {
-    // Line endings don't matter: `lines()` leaves out both kinds
-    let old: Vec<&str> = old.lines().collect();
-    let new: Vec<&str> = new.lines().collect();
-    let deadline = Instant::now() + TIME_LIMIT;
+/// `old_shown` are the `shown_lines()` of `old`.
+pub fn changes(old: &str, new: &str, old_shown: &[bool]) -> Vec<Change> {
+    changes_until(old, new, old_shown, Instant::now() + TIME_LIMIT)
+}
+
+fn changes_until(old: &str, new: &str, old_shown: &[bool], deadline: Instant) -> Vec<Change> {
+    let old = comparable_lines(old);
+    let new = comparable_lines(new);
     // Patience goes by the lines that occur once. Others would match up the blank
     // lines between unrelated paragraphs.
     let ops =
@@ -60,7 +102,9 @@ pub fn changes(old: &str, new: &str) -> Vec<Change> {
     let mut changes: Vec<Change> = Vec::new();
     for op in ops.iter().filter(|op| op.tag() != DiffTag::Equal) {
         let (old_range, new_range) = (op.old_range(), op.new_range());
-        let had_text = old[old_range.clone()].iter().any(|l| !l.trim().is_empty());
+        let had_text = old_range
+            .clone()
+            .any(|i| !old[i].trim().is_empty() && old_shown.get(i) == Some(&true));
         match changes.last_mut() {
             Some(last) if last.old.end == old_range.start && last.new.end == new_range.start => {
                 last.old.end = old_range.end;
@@ -89,7 +133,8 @@ pub fn old_line(changes: &[Change], new_line: usize) -> Option<usize> {
 /// Finds the rendered lines that show `changes`.
 ///
 /// Some changes can't be seen, such as those of blank lines or comments. They
-/// are left out, unless they replaced text, which then counts as deleted.
+/// are left out, unless they replaced text that could be seen, which then counts
+/// as deleted.
 pub fn mark(lines: &[Line], changes: &[Change]) -> Marks {
     if changes.is_empty() {
         return Marks::default();
@@ -138,7 +183,7 @@ mod tests {
 
     /// The line ranges of the changes, old and new.
     fn ranges(old: &str, new: &str) -> Vec<(Range<usize>, Range<usize>)> {
-        changes(old, new)
+        changes(old, new, &[])
             .into_iter()
             .map(|c| (c.old, c.new))
             .collect()
@@ -173,9 +218,33 @@ mod tests {
     }
 
     #[test]
+    fn trailing_whitespace_is_a_change_only_in_a_line_break() {
+        assert_eq!(ranges("a  \n\nb \nc\t\n   \nd", "a\n\nb\nc\n\nd  "), []);
+        assert_eq!(ranges("a  \nb\n", "a\nb\n"), [(0..1, 0..1)]);
+        assert_eq!(ranges("a  \nb\n", "a    \nb\n"), []);
+        // Only spaces and tabs are left out, so this stays on char boundaries
+        assert_eq!(ranges("é\u{3000}  \nb", "é\u{3000}\nb"), [(0..1, 0..1)]);
+    }
+
+    #[test]
+    fn changes_are_right_without_time_left() {
+        let old: String = (0..500).map(|i| format!("{}\n", i % 7)).collect();
+        let new: String = (0..500).map(|i| format!("{}\n", i % 5)).collect();
+        let changes = changes_until(&old, &new, &[], Instant::now());
+        // What is not part of a change must be equal
+        let (old, new): (Vec<_>, Vec<_>) = (old.lines().collect(), new.lines().collect());
+        let (mut old_at, mut new_at) = (0, 0);
+        for change in &changes {
+            assert_eq!(old[old_at..change.old.start], new[new_at..change.new.start]);
+            (old_at, new_at) = (change.old.end, change.new.end);
+        }
+        assert_eq!(old[old_at..], new[new_at..]);
+    }
+
+    #[test]
     fn old_line_skips_the_changes() {
         // b is replaced by two lines, d is deleted
-        let changes = changes("a\nb\nc\nd\ne\n", "a\nx\ny\nc\ne\n");
+        let changes = changes("a\nb\nc\nd\ne\n", "a\nx\ny\nc\ne\n", &[]);
         let old: Vec<_> = (0..5).map(|line| old_line(&changes, line)).collect();
         assert_eq!(old, [Some(0), None, None, Some(2), Some(4)]);
     }
@@ -190,10 +259,18 @@ mod tests {
             .collect()
     }
 
-    /// The marks as text, and the starts.
+    #[test]
+    fn shown_lines_are_those_with_a_rendered_line() {
+        let lines = lines(&[Some(1..3), Some(1..3), None, Some(4..5)]);
+        assert_eq!(shown_lines(&lines), [false, true, true, false, true]);
+        assert!(shown_lines(&[]).is_empty());
+    }
+
+    /// The marks as text, and the starts. All of the old lines were shown.
     fn marked(old: &str, new: &str, sources: &[Option<Range<usize>>]) -> (String, Vec<usize>) {
         let lines = lines(sources);
-        let marks = mark(&lines, &changes(old, new));
+        let old_shown = vec![true; old.lines().count()];
+        let marks = mark(&lines, &changes(old, new, &old_shown));
         let text = (0..lines.len())
             .map(|i| match marks.get(i) {
                 None => '.',
