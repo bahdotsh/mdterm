@@ -177,6 +177,8 @@ The directory is scanned in the background. Hidden directories (except `.github`
 | `<` / `>` | Scroll wide tables and diagrams sideways |
 | `g` / `Home` | First slide |
 | `G` / `End` | Last slide |
+| `{` / `}` | Slide with the previous / next change |
+| `x` | Clear the marks of changes |
 
 The lists of a document (contents, links, reminders) are not available in slide mode.
 

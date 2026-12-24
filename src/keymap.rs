@@ -192,7 +192,14 @@ fn is_active(binding: &Binding, ctx: Context) -> bool {
                 || everywhere
                 || matches!(
                     binding.action,
-                    ScrollLeft | ScrollRight | ToggleTheme | FilePicker | Quit
+                    ScrollLeft
+                        | ScrollRight
+                        | PrevChange
+                        | NextChange
+                        | ClearChanges
+                        | ToggleTheme
+                        | FilePicker
+                        | Quit
                 )
         }
         Context::Help => is_movement || everywhere || binding.action == Quit,

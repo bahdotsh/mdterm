@@ -2586,6 +2586,29 @@ mod tests {
     }
 
     #[test]
+    fn sources_are_in_order() {
+        // `diff::mark()` searches the lines by their source
+        for input in [
+            "a[^1] b\n\n[^1]: note\n    more\n\nafter\n",
+            "- a\n\n  ```\n  code\n  ```\n\n  > q\n  > r\n- b\n  1. c\n     d\n\nend\n",
+            "| a |\n|---|\n| 1 |\n\ntext ![i](x.png) more\nline\n\nterm\n: def\n  cont\n",
+            "> - a\n>   b\n> - c\n>\n> para\n> two\n\n# H\n\n**bold\nacross** lines\n",
+            "1. a\n\n   | t |\n   |---|\n   | r |\n\n2. b\n\n$$\nx\n$$\n",
+            "text<br>more\nline\n\n<details>\n\ninner\n\n</details>\n\ntail\n",
+        ] {
+            let (lines, _) = render_test(input);
+            let sources: Vec<_> = lines.iter().filter_map(|l| l.source.as_ref()).collect();
+            assert!(!sources.is_empty());
+            assert!(
+                sources
+                    .windows(2)
+                    .all(|s| s[0].start <= s[1].start && s[0].end <= s[1].end),
+                "{input:?}: {sources:?}"
+            );
+        }
+    }
+
+    #[test]
     fn source_counts_frontmatter_and_ignores_escape_sequences() {
         assert_eq!(
             sources("---\na: 1\n\nb: 2\n---\n\ntext\n"),
