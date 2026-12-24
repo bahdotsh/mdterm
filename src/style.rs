@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crossterm::style::Color;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -110,6 +112,10 @@ pub struct Line {
     /// counting a blockquote bar), and `wrap_lines` indents continuation lines
     /// by as much.
     pub hang: usize,
+    /// The lines of the source file this line shows, counted from 0. A paragraph
+    /// is one line until it is wrapped, so it can span several. None for lines
+    /// the renderer adds, such as table rules and the space between blocks.
+    pub source: Option<Range<usize>>,
 }
 
 impl Line {
@@ -235,8 +241,9 @@ pub fn wrap_lines_with(lines: &[Line], width: usize, overflow: Overflow) -> Vec<
     if width == 0 {
         return lines.to_vec();
     }
-    let mut result = Vec::new();
+    let mut result: Vec<Line> = Vec::new();
     for line in lines {
+        let first = result.len();
         if line.spans.is_empty()
             || line.display_width() <= width
             || (overflow == Overflow::Scroll && line.is_grid())
@@ -295,6 +302,9 @@ pub fn wrap_lines_with(lines: &[Line], width: usize, overflow: Overflow) -> Vec<
                 first.meta = line.meta.clone();
             }
             result.extend(wrapped);
+        }
+        for piece in &mut result[first..] {
+            piece.source = line.source.clone();
         }
     }
     result
@@ -542,6 +552,43 @@ fn word_wrap(line: &Line, width: usize) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_wrapped_piece_keeps_the_source() {
+        let bar = StyledSpan {
+            text: BLOCKQUOTE_PREFIX.to_string(),
+            style: Style::frame(),
+        };
+        let text = plain_line("some words that need wrapping").spans;
+        for (spans, meta, hang) in [
+            (text.clone(), LineMeta::None, 0),
+            (
+                [vec![StyledSpan::indent(2)], text.clone()].concat(),
+                LineMeta::ListItem { list_id: 1 },
+                2,
+            ),
+            ([vec![bar], text.clone()].concat(), LineMeta::None, 0),
+            (
+                text,
+                LineMeta::CodeContent {
+                    block_id: 0,
+                    diagram: true,
+                },
+                0,
+            ),
+        ] {
+            let line = Line {
+                spans,
+                meta,
+                hang,
+                source: Some(3..5),
+                ..Default::default()
+            };
+            let wrapped = wrap_lines(&[line], 12);
+            assert!(wrapped.len() > 1 || wrapped[0].is_grid());
+            assert!(wrapped.iter().all(|l| l.source == Some(3..5)));
+        }
+    }
 
     /// Helper: build a single-span Line with the given text.
     fn plain_line(text: &str) -> Line {
