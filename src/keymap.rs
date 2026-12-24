@@ -46,6 +46,9 @@ pub enum Action {
     Bottom,
     PrevHeading,
     NextHeading,
+    PrevChange,
+    NextChange,
+    ClearChanges,
     NextFile,
     PrevFile,
     Back,
@@ -147,6 +150,9 @@ static BINDINGS: &[Binding] = {
         bind(Bottom, "bottom", General, &[ch('G'), key(KeyCode::End)], key(KeyCode::End)),
         bind(PrevHeading, "prev_heading", General, &[ch('[')], ch('[')),
         bind(NextHeading, "next_heading", General, &[ch(']')], ch(']')),
+        bind(PrevChange, "prev_change", General, &[ch('{')], ch('{')),
+        bind(NextChange, "next_change", General, &[ch('}')], ch('}')),
+        bind(ClearChanges, "clear_changes", General, &[ch('x')], ch('x')),
         bind(NextFile, "next_file", General, &[key(KeyCode::Tab)], key(KeyCode::Tab)),
         bind(PrevFile, "prev_file", General, &[key(KeyCode::BackTab)], key(KeyCode::BackTab)),
         bind(Back, "back", General, &[key(KeyCode::Backspace)], key(KeyCode::Backspace)),
@@ -186,7 +192,14 @@ fn is_active(binding: &Binding, ctx: Context) -> bool {
                 || everywhere
                 || matches!(
                     binding.action,
-                    ScrollLeft | ScrollRight | ToggleTheme | FilePicker | Quit
+                    ScrollLeft
+                        | ScrollRight
+                        | PrevChange
+                        | NextChange
+                        | ClearChanges
+                        | ToggleTheme
+                        | FilePicker
+                        | Quit
                 )
         }
         Context::Help => is_movement || everywhere || binding.action == Quit,

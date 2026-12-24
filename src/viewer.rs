@@ -18,6 +18,7 @@ use crossterm::{
 
 use unicode_width::UnicodeWidthStr;
 
+use crate::diff::{self, Change, Mark};
 use crate::file_picker::{FilePickerState, listed_path, openable_path, sanitize_for_terminal};
 use crate::keymap::{Action, Context, KeyMap};
 use crate::label::LabelSet;
@@ -490,6 +491,18 @@ struct ViewerState {
     content: String,
     filename: String,
 
+    // Changes since the file was opened
+    /// The content that the document is compared with after a reload.
+    baseline: String,
+    /// Which lines of the baseline could be seen. Set by the first reload that
+    /// follows it.
+    baseline_shown: Vec<bool>,
+    changes: Vec<Change>,
+    change_marks: diff::Marks,
+    /// Index into `change_marks.starts` of the change last jumped to. Not used
+    /// in slide mode.
+    current_change: Option<usize>,
+
     // Display
     theme: Theme,
     alternate_theme: Theme,
@@ -701,6 +714,11 @@ impl ViewerState {
             current_file_idx: (!start_in_picker).then_some(0),
             has_stdin,
             stdin_content: String::new(),
+            baseline: opts.initial_content.clone(),
+            baseline_shown: Vec::new(),
+            changes: Vec::new(),
+            change_marks: diff::Marks::default(),
+            current_change: None,
             content: opts.initial_content,
             filename: opts.filename,
             theme: opts.theme,
@@ -1042,6 +1060,11 @@ impl ViewerState {
         self.rebuild();
     }
 
+    fn is_json(&self) -> bool {
+        // Without a document, `filename` is a directory that may end in anything.
+        self.current_file_idx.is_some() && self.filename.ends_with(".json")
+    }
+
     fn rebuild(&mut self) {
         // Save the scroll position before re-rendering.  finalize_layout()
         // adjusts the offset for image-row expansion, but when called from
@@ -1051,9 +1074,7 @@ impl ViewerState {
         let saved_offset = self.offset;
 
         let cw = self.content_width();
-        // Without a document, `filename` is a directory that may end in anything.
-        let is_json = self.current_file_idx.is_some() && self.filename.ends_with(".json");
-        let (lines, doc_info) = if is_json {
+        let (lines, doc_info) = if self.is_json() {
             // Parse once and cache
             if self.cached_json.is_none() {
                 match serde_json::from_str(&self.content) {
@@ -1293,6 +1314,12 @@ impl ViewerState {
         }
 
         self.reminder_entries = collect_reminders(&self.wrapped, &self.doc_info.reminders);
+        self.change_marks = diff::mark(
+            &self.wrapped,
+            &self.changes,
+            &self.content,
+            &self.baseline_shown,
+        );
         self.clamp_reminders();
         if self.reminder_entries.is_empty() && self.mode == ViewMode::Reminders {
             self.set_mode(ViewMode::Normal);
@@ -1354,10 +1381,7 @@ impl ViewerState {
         if let Ok(new_content) = std::fs::read_to_string(path)
             && new_content != self.content
         {
-            self.content = new_content;
-            self.cached_json = None;
-            self.rebuild();
-            self.set_toast("File reloaded");
+            self.reload(new_content);
             reloaded = true;
         }
         // Re-establish the watch after atomic saves (inode was replaced).
@@ -1366,6 +1390,30 @@ impl ViewerState {
             self.watch_current_file();
         }
         reloaded || need_rewatch
+    }
+
+    /// Shows the new content of the current file and marks what changed.
+    fn reload(&mut self, content: String) {
+        if self.changes.is_empty() {
+            // The lines on screen are still those of the baseline
+            self.baseline_shown = diff::shown_lines(&self.wrapped);
+        }
+        self.content = content;
+        self.cached_json = None;
+        self.update_changes();
+        self.rebuild();
+        self.set_toast(match self.change_marks.starts.len() {
+            // There is no line left to put a mark on
+            0 if !self.changes.is_empty()
+                && self.baseline_shown.contains(&true)
+                && diff::shown_lines(&self.wrapped).is_empty() =>
+            {
+                "File reloaded · no text is left".to_string()
+            }
+            0 => "File reloaded".to_string(),
+            1 => "File reloaded · 1 change".to_string(),
+            n => format!("File reloaded · {n} changes"),
+        });
     }
 
     /// Set up the file watcher for the current file.
@@ -1407,6 +1455,7 @@ impl ViewerState {
         }
         self.current_file_idx = Some(idx);
         self.filename = self.files[idx].clone();
+        self.reset_baseline();
         self.offset = 0;
         self.h_offset = 0;
         self.search.clear();
@@ -1415,6 +1464,121 @@ impl ViewerState {
         self.current_slide = 0;
         self.rebuild();
         self.watch_current_file();
+    }
+
+    /// Finds the changes since the file was opened. The marks follow with the
+    /// next `rebuild()`.
+    fn update_changes(&mut self) {
+        // Not with the previous content, so that the changes of several saves
+        // add up
+        self.changes = if self.is_json() {
+            // Its lines have no source, so nothing could be marked
+            Vec::new()
+        } else {
+            diff::changes(&self.baseline, &self.content, &self.baseline_shown)
+        };
+        self.current_change = None;
+    }
+
+    /// Forgets the changes so far.
+    fn reset_baseline(&mut self) {
+        self.baseline.clone_from(&self.content);
+        self.changes.clear();
+        self.change_marks = diff::Marks::default();
+        self.current_change = None;
+    }
+
+    /// Scrolls to the next or previous change, going around at the ends.
+    fn jump_to_change(&mut self, forward: bool) {
+        let starts = &self.change_marks.starts;
+        let count = starts.len();
+        if count == 0 {
+            self.set_toast("No changes are marked");
+            return;
+        }
+        if self.slide_mode {
+            self.jump_to_changed_slide(forward);
+            return;
+        }
+        // Go on from the last one, unless it was scrolled out of view
+        let screen = self.offset..self.offset + self.viewport();
+        let current = self
+            .current_change
+            .filter(|&i| starts.get(i).is_some_and(|line| screen.contains(line)));
+        let below = starts.partition_point(|&line| line < screen.start);
+        let target = match (current, forward) {
+            (Some(i), true) => i + 1,
+            (Some(i), false) => i + count - 1,
+            (None, true) => below,
+            (None, false) => below + count - 1,
+        } % count;
+        let line = starts[target];
+        self.current_change = Some(target);
+        // Leave some lines above it for context
+        let offset = line.saturating_sub(self.viewport() / 4);
+        self.scroll_to(offset.min(self.max_offset()));
+        self.set_toast(format!("Change {}/{count}", target + 1));
+    }
+
+    /// Goes to the next or previous slide with a change, going around at the
+    /// ends. Slides don't scroll, so there is nothing to jump to within one.
+    fn jump_to_changed_slide(&mut self, forward: bool) {
+        let boundaries = &self.slide_boundaries;
+        let mut slides: Vec<usize> = self
+            .change_marks
+            .starts
+            .iter()
+            .map(|&line| {
+                boundaries
+                    .partition_point(|&start| start <= line)
+                    .saturating_sub(1)
+            })
+            .collect();
+        slides.dedup();
+        let count = slides.len();
+        if count == 0 {
+            return;
+        }
+        let target = if forward {
+            slides.partition_point(|&slide| slide <= self.current_slide)
+        } else {
+            slides.partition_point(|&slide| slide < self.current_slide) + count - 1
+        } % count;
+        self.go_to_slide(slides[target]);
+        self.set_toast(format!("Changed slide {}/{count}", target + 1));
+    }
+
+    /// Repeats a checkbox toggle at `offset` of the content in the baseline, as
+    /// the user knows about this change and it needs no mark.
+    fn toggle_in_baseline(&mut self, offset: usize, original: &str, replacement: &str) {
+        let line_start = self.content[..offset].rfind('\n').map_or(0, |i| i + 1);
+        let line = self.content[..line_start].matches('\n').count();
+        let Some(old_line) = diff::old_line(&self.changes, line) else {
+            // Part of a change, which the toggle may have undone
+            self.update_changes();
+            return;
+        };
+        let old_start: usize = self
+            .baseline
+            .split_inclusive('\n')
+            .take(old_line)
+            .map(str::len)
+            .sum();
+        let at = old_start + offset - line_start;
+        if self.baseline.get(at..at + 3) == Some(original) {
+            self.baseline.replace_range(at..at + 3, replacement);
+        }
+    }
+
+    /// Clears the marks. Later changes are compared with the file as it is now.
+    fn clear_changes(&mut self) {
+        let had_marks = !self.change_marks.starts.is_empty();
+        self.reset_baseline();
+        self.set_toast(if had_marks {
+            "Change marks cleared"
+        } else {
+            "No changes are marked"
+        });
     }
 
     fn heading_lines(&self) -> Vec<usize> {
@@ -1488,6 +1652,7 @@ impl ViewerState {
             return;
         }
 
+        self.toggle_in_baseline(bracket_offset, original, replacement);
         self.rebuild();
         let label = if currently_checked {
             "Unchecked"
@@ -2857,6 +3022,11 @@ fn handle_normal(state: &mut ViewerState, code: KeyCode, mods: KeyModifiers) -> 
             }
         }
 
+        // Changes since the file was opened: { prev, } next
+        KeyCode::Char('{') => state.jump_to_change(false),
+        KeyCode::Char('}') => state.jump_to_change(true),
+        KeyCode::Char('x') => state.clear_changes(),
+
         // File switching
         KeyCode::Tab if state.files.len() > 1 => {
             let next = state
@@ -2946,6 +3116,9 @@ fn handle_slide_keys(state: &mut ViewerState, code: KeyCode) -> bool {
         }
         KeyCode::Char('<') => state.scroll_sideways(-H_KEY_STEP),
         KeyCode::Char('>') => state.scroll_sideways(H_KEY_STEP),
+        KeyCode::Char('{') => state.jump_to_change(false),
+        KeyCode::Char('}') => state.jump_to_change(true),
+        KeyCode::Char('x') => state.clear_changes(),
         KeyCode::Char('t') => {
             state.toggle_theme();
         }
@@ -3723,11 +3896,21 @@ fn render_frame(stdout: &mut impl Write, state: &mut ViewerState) -> io::Result<
         let more_left = if h_shift > 0 { "‹" } else { " " };
         let more_right = if h_shift < h_overflow { "›" } else { " " };
 
+        // The border is heavy next to a change, and only the half towards the
+        // deleted lines if there is nothing else left of it
+        let mark = line.and_then(|_| state.change_marks.get(line_idx));
+        let (border, border_color) = match mark {
+            None => ("│", theme.border),
+            Some(Mark::Changed) => ("┃", theme.change_marker),
+            Some(Mark::DeletedAbove) => ("╿", theme.change_marker),
+            Some(Mark::DeletedBelow) => ("╽", theme.change_marker),
+        };
+
         queue!(
             stdout,
             SetBackgroundColor(theme.bg),
-            SetForegroundColor(theme.border),
-            Print("│"),
+            SetForegroundColor(border_color),
+            Print(border),
             SetForegroundColor(theme.position),
             Print(more_left),
             SetAttribute(Attribute::Reset),
@@ -5035,6 +5218,8 @@ pub(crate) fn help_sections(keys: &KeyMap) -> Vec<HelpSection> {
                 key(Action::Bottom, "Go to bottom"),
                 key(Action::PrevHeading, "Jump to previous heading"),
                 key(Action::NextHeading, "Jump to next heading"),
+                key(Action::PrevChange, "Jump to previous change"),
+                key(Action::NextChange, "Jump to next change"),
                 key(Action::NextFile, "Next file"),
                 key(Action::PrevFile, "Previous file"),
                 key(Action::Back, "Go back (after following a link)"),
@@ -5064,6 +5249,7 @@ pub(crate) fn help_sections(keys: &KeyMap) -> Vec<HelpSection> {
                 key(Action::CopyCode, "Copy nearest code block"),
                 key(Action::ToggleTheme, "Toggle dark / light theme"),
                 key(Action::ToggleLineNumbers, "Toggle line numbers"),
+                key(Action::ClearChanges, "Clear the marks of changes"),
                 key(Action::ToggleMouse, "Toggle mouse capture (native select)"),
                 key(Action::Redraw, "Redraw the screen"),
             ],
@@ -8106,6 +8292,285 @@ mod tests {
             "---|".repeat(10),
             row("b", "[b9](http://x)"),
         )
+    }
+
+    /// The border next to each line that has a mark, and the text of the line.
+    fn marked_rows(state: &mut ViewerState) -> Vec<String> {
+        screen_text(state)
+            .iter()
+            .filter(|row| row.starts_with(['┃', '╿', '╽']))
+            .map(|row| {
+                let text = row.trim_end_matches(['│', '┃', ' ']);
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            })
+            .collect()
+    }
+
+    fn toast(state: &ViewerState) -> &str {
+        state.toast.as_ref().map_or("", |(text, _)| text)
+    }
+
+    #[test]
+    fn a_reload_marks_what_changed_since_the_file_was_opened() {
+        let mut state = make_state(&[], "# Title\n\none\n\ntwo\n\nthree\n\nfour\n", None);
+        assert!(marked_rows(&mut state).is_empty());
+
+        state.reload("# Title\n\nONE\n\ntwo\n\nthree\n\nfour\n".to_string());
+        assert_eq!(toast(&state), "File reloaded · 1 change");
+        state.toast = None;
+        assert_eq!(marked_rows(&mut state), ["┃ ONE"]);
+
+        // The first change is still there after the second
+        state.reload("# Title\n\nONE\n\ntwo\n\nfour\n\nfive\n".to_string());
+        assert_eq!(toast(&state), "File reloaded · 3 changes");
+        state.toast = None;
+        assert_eq!(marked_rows(&mut state), ["┃ ONE", "╿ four", "┃ five"]);
+
+        state.reload("# Title\n\none\n\ntwo\n\nthree\n\nfour\n".to_string());
+        assert_eq!(toast(&state), "File reloaded");
+        state.toast = None;
+        assert!(marked_rows(&mut state).is_empty());
+    }
+
+    #[test]
+    fn changes_of_text_that_is_not_shown_are_not_marked() {
+        for (old, new) in [
+            ("one\n\n<!-- a -->\n\ntwo\n", "one\n\n<!-- b -->\n\ntwo\n"),
+            ("one\n\n<!-- a -->\n\ntwo\n", "one\n\ntwo\n"),
+            (
+                "[a][r]\n\ntwo\n\n[r]: x.md\n",
+                "[a][r]\n\ntwo\n\n[r]: y.md\n",
+            ),
+            ("one  \n\ntwo\n", "one\n\ntwo\n"),
+        ] {
+            let mut state = make_state(&[], old, None);
+            state.reload(new.to_string());
+            assert_eq!(toast(&state), "File reloaded", "{old:?}");
+            state.toast = None;
+            assert!(marked_rows(&mut state).is_empty(), "{old:?}");
+        }
+
+        // Text that was replaced by a comment is gone, also after another reload
+        let mut state = make_state(&[], "one\n\nold\n\ntwo\n", None);
+        for comment in ["a", "b"] {
+            state.reload(format!("one\n\n<!-- {comment} -->\n\ntwo\n"));
+            state.toast = None;
+            assert_eq!(marked_rows(&mut state), ["╿ two"]);
+        }
+        // From here on, the comment is what it was before
+        key(&mut state, KeyCode::Char('x'));
+        state.reload("one\n\n<!-- c -->\n\ntwo\n".to_string());
+        assert_eq!(toast(&state), "File reloaded");
+    }
+
+    #[test]
+    fn text_that_is_commented_out_or_in_is_marked() {
+        let shown = "one\n\na\n\nb\n\ntwo\n\nthree\n";
+        let hidden = "one\n\n<!--\na\n\nb\n-->\n\ntwo\n\nthree\n";
+        for (old, new, marks) in [
+            (shown, hidden, vec!["╿ two"]),
+            (hidden, shown, vec!["┃ a", "", "┃ b"]),
+        ] {
+            let mut state = make_state(&[], old, None);
+            state.reload(new.to_string());
+            assert_eq!(toast(&state), "File reloaded · 1 change", "{new:?}");
+            state.toast = None;
+            assert_eq!(marked_rows(&mut state), marks, "{new:?}");
+
+            // Changes with only a blank line in between stay apart
+            state.reload(new.replace("one", "ONE").replace("three", "THREE"));
+            assert_eq!(toast(&state), "File reloaded · 3 changes", "{new:?}");
+
+            state.reload(old.to_string());
+            assert_eq!(toast(&state), "File reloaded");
+        }
+    }
+
+    #[test]
+    fn only_the_changed_row_of_a_table_is_marked() {
+        for table in [
+            "| a |\n|---|\n| b |\n| c |\n| ![i](x.png) |\n",
+            "- | a |\n  |---|\n  | b |\n  | c |\n",
+        ] {
+            let mut state = make_state(&[], table, None);
+            state.reload(table.replace("| b |", "| B |"));
+            assert_eq!(toast(&state), "File reloaded · 1 change", "{table:?}");
+            state.toast = None;
+            let rows = marked_rows(&mut state);
+            assert_eq!(rows.len(), 1, "{table:?}: {rows:?}");
+            assert!(rows[0].contains('B'), "{table:?}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn deleting_everything_is_told() {
+        let mut state = make_state(&[], "one\n\ntwo\n", None);
+        state.reload("<!--\none\n\ntwo\n-->\n".to_string());
+        assert_eq!(toast(&state), "File reloaded · no text is left");
+        state.reload(String::new());
+        assert_eq!(toast(&state), "File reloaded · no text is left");
+        // An editor may empty the file before it writes the new content
+        state.reload("one\n\nTWO\n".to_string());
+        assert_eq!(toast(&state), "File reloaded · 1 change");
+        state.toast = None;
+        assert_eq!(marked_rows(&mut state), ["┃ TWO"]);
+    }
+
+    #[test]
+    fn marks_follow_a_resize() {
+        let mut state = make_state(&[], "one\n\ntwo\n", None);
+        state.reload(format!("one\n\n{}\n\ntwo\n", "word ".repeat(30)));
+        state.toast = None;
+        assert_eq!(marked_rows(&mut state).len(), 2);
+        handle_event(&mut state, Event::Resize(44, 24));
+        assert_eq!(marked_rows(&mut state).len(), 4);
+    }
+
+    #[test]
+    fn change_keys_go_around_and_clear() {
+        let old: String = (0..60).map(|i| format!("line {i}\n\n")).collect();
+        let new = old
+            .replace("line 5\n", "new 5\n")
+            .replace("line 30\n", "new 30\n")
+            .replace("line 58\n", "new 58\n")
+            .replace("line 59\n", "new 59\n");
+        let mut state = make_state(&[], &old, None);
+        key(&mut state, KeyCode::Char('}'));
+        assert_eq!(toast(&state), "No changes are marked");
+
+        state.reload(new);
+        // The last two are both on the last screen
+        assert_eq!(state.change_marks.starts.len(), 4);
+        for (c, expected) in [
+            ('}', 1),
+            ('}', 2),
+            ('}', 3),
+            ('}', 4),
+            ('}', 1),
+            ('{', 4),
+            ('{', 3),
+        ] {
+            key(&mut state, KeyCode::Char(c));
+            assert_eq!(toast(&state), format!("Change {expected}/4"));
+            let line = state.change_marks.starts[expected - 1];
+            assert!((state.offset..state.offset + state.viewport()).contains(&line));
+        }
+
+        // After scrolling away it goes on from what is on screen
+        key(&mut state, KeyCode::Home);
+        key(&mut state, KeyCode::Char('}'));
+        assert_eq!(toast(&state), "Change 1/4");
+        key(&mut state, KeyCode::Home);
+        for _ in 0..2 {
+            key(&mut state, KeyCode::PageDown);
+        }
+        key(&mut state, KeyCode::Char('{'));
+        assert_eq!(toast(&state), "Change 1/4");
+
+        key(&mut state, KeyCode::Char('x'));
+        assert_eq!(toast(&state), "Change marks cleared");
+        state.toast = None;
+        assert!(marked_rows(&mut state).is_empty());
+        // Changes from here on are marked again
+        let content = state.content.replace("line 0\n", "new 0\n");
+        state.reload(content);
+        assert_eq!(toast(&state), "File reloaded · 1 change");
+    }
+
+    #[test]
+    fn a_ticked_checkbox_is_not_marked() {
+        let mut state = make_state(&[], "top\n\n- [ ] a\n- [ ] b\n", None);
+        let tick = |state: &mut ViewerState, text: &str| {
+            let at = state.content.find(text).unwrap();
+            state.toggle_task(at, false);
+            assert_eq!(&state.content[at..at + 3], "[x]");
+        };
+        // The line of the checkbox is another one before the change
+        state.reload("top\n\nnew\n\n- [ ] a\n- [ ] b\n".to_string());
+        tick(&mut state, "[ ] b");
+        assert_eq!(state.baseline, "top\n\n- [ ] a\n- [x] b\n");
+        state.reload("top\n\nnew\n\n- [ ] a\n- [x] b\n- c\n".to_string());
+        state.toast = None;
+        assert_eq!(marked_rows(&mut state), ["┃ new", "┃ • c"]);
+    }
+
+    #[test]
+    fn a_ticked_checkbox_is_not_marked_with_other_line_endings() {
+        let mut state = make_state(&[], "top\r\n\r\n- [ ] a\r\n", None);
+        state.reload("top\n\nnew\n\n- [ ] a\n".to_string());
+        let at = state.content.find("[ ]").unwrap();
+        state.toggle_task(at, false);
+        assert_eq!(state.baseline, "top\r\n\r\n- [x] a\r\n");
+    }
+
+    #[test]
+    fn undoing_a_change_with_a_checkbox_removes_its_mark() {
+        let mut state = make_state(&[], "- [ ] a\n- [ ] b\n", None);
+        state.reload("- [x] a\n- [ ] b\n".to_string());
+        assert_eq!(state.change_marks.starts.len(), 1);
+        state.toggle_task(state.content.find("[x]").unwrap(), true);
+        assert_eq!(state.content, state.baseline);
+        state.toast = None;
+        assert!(marked_rows(&mut state).is_empty());
+    }
+
+    #[test]
+    fn change_keys_work_in_slide_mode() {
+        // The last slide has two changes, which are one stop
+        let old = "# one\n\na\n\n---\n\n# two\n\nb\n\n---\n\n# three\n\nc\n\nd\n\ne\n";
+        let mut state = make_state(&[], old, None);
+        state.slide_mode = true;
+        state.rebuild();
+        state.reload(
+            old.replace("\na\n", "\nA\n")
+                .replace("\nc\n", "\nC\n")
+                .replace("\ne\n", "\nE\n"),
+        );
+        assert_eq!(state.change_marks.starts.len(), 3);
+        state.go_to_slide(1);
+        for (c, change, slide) in [('}', 2, 2), ('}', 1, 0), ('{', 2, 2), ('{', 1, 0)] {
+            key(&mut state, KeyCode::Char(c));
+            assert_eq!(toast(&state), format!("Changed slide {change}/2"));
+            assert_eq!(state.current_slide, slide);
+        }
+        // After changing the slide it goes on from there
+        state.go_to_slide(1);
+        key(&mut state, KeyCode::Char('{'));
+        assert_eq!(state.current_slide, 0);
+
+        state.toast = None;
+        assert_eq!(marked_rows(&mut state), ["┃ A"]);
+        key(&mut state, KeyCode::Char('x'));
+        assert_eq!(toast(&state), "Change marks cleared");
+        state.toast = None;
+        assert!(marked_rows(&mut state).is_empty());
+    }
+
+    #[test]
+    fn opening_another_file_clears_the_marks() {
+        let dir = std::env::temp_dir().join(format!("mdterm-marks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [dir.join("a.md"), dir.join("b.md")];
+        for file in &files {
+            std::fs::write(file, "one\n").unwrap();
+        }
+        let mut state = make_state(&files, "one\n", None);
+        state.reload("two\n".to_string());
+        assert_eq!(state.change_marks.starts.len(), 1);
+        assert!(state.switch_file(1));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(state.baseline, "one\n");
+        assert!(state.changes.is_empty());
+        assert!(state.change_marks.starts.is_empty());
+    }
+
+    #[test]
+    fn json_has_no_marks() {
+        let mut state = make_state(&[PathBuf::from("a.json")], "{\"a\": 1}", None);
+        state.reload("{\"a\": 2}".to_string());
+        assert!(state.changes.is_empty());
+        assert_eq!(toast(&state), "File reloaded");
+        assert!(marked_rows(&mut state).is_empty());
     }
 
     /// The text on screen, by row.

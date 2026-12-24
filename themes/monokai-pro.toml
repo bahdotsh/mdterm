@@ -31,6 +31,7 @@ label_todo_bg = "ffd866"
 label_fixme_bg = "ff6188"
 label_note_bg = "78dce8"
 label_muted_bg = "939293"
+change_marker = "ffd866"
 
 # Blockquote & Links
 blockquote_bar = "ab9df2"

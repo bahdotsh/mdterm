@@ -32,6 +32,7 @@ label_todo_bg = "dbbc7f"
 label_fixme_bg = "e67e80"
 label_note_bg = "7fbbb3"
 label_muted_bg = "9da9a0"
+change_marker = "dbbc7f"
 
 # Blockquote & Links
 blockquote_bar = "d699b6"

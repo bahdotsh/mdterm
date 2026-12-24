@@ -2,6 +2,7 @@ mod ansi;
 mod config;
 mod definition;
 mod diagram;
+mod diff;
 mod export;
 mod file_picker;
 mod highlight;
