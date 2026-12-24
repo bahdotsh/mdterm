@@ -1197,6 +1197,7 @@ impl ViewerState {
                     offset_delta += actual_rows as isize - total_rows as isize;
                 }
 
+                let source = self.wrapped[i].source.clone();
                 for r in 0..actual_rows {
                     new_wrapped.push(Line {
                         spans: vec![],
@@ -1206,6 +1207,7 @@ impl ViewerState {
                             row: r,
                             total_rows: actual_rows,
                         },
+                        source: source.clone(),
                         ..Default::default()
                     });
                 }

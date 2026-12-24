@@ -2,6 +2,7 @@ use crossterm::style::Color;
 use pulldown_cmark::{
     Alignment, CodeBlockKind, Event, HeadingLevel, MetadataBlockKind, Options, Parser, Tag, TagEnd,
 };
+use std::ops::Range;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, Style as SynStyle, ThemeSet};
 use syntect::parsing::SyntaxSet;
@@ -54,6 +55,7 @@ struct Renderer<'a> {
     heading_text: String,
     in_blockquote: bool,
     in_code_block: bool,
+    code_block_fenced: bool,
     code_block_lang: String,
     code_block_content: String,
     /// Offsets in `code_block_content` where the escape sequences change style
@@ -81,6 +83,10 @@ struct Renderer<'a> {
 
     // Task list state
     source: &'a str,
+    /// Byte offset where each line of `source` starts
+    line_starts: Vec<usize>,
+    /// The source lines of what is in `current_spans`
+    current_source: Option<Range<usize>>,
     current_task_checked: Option<bool>,
     current_task_bracket_pos: Option<usize>,
 
@@ -89,6 +95,8 @@ struct Renderer<'a> {
     table_alignments: Vec<Alignment>,
     table_head: Vec<Vec<StyledSpan>>,
     table_rows: Vec<Vec<Vec<StyledSpan>>>,
+    /// The source lines of the header and then of each row
+    table_sources: Vec<Range<usize>>,
     table_cell_spans: Vec<StyledSpan>,
     in_table_head: bool,
     table_current_row: Vec<Vec<StyledSpan>>,
@@ -153,6 +161,7 @@ impl<'a> Renderer<'a> {
             heading_text: String::new(),
             in_blockquote: false,
             in_code_block: false,
+            code_block_fenced: false,
             code_block_lang: String::new(),
             code_block_content: String::new(),
             code_block_ansi: Vec::new(),
@@ -167,12 +176,17 @@ impl<'a> Renderer<'a> {
             first_term: false,
             definitions: Vec::new(),
             source,
+            line_starts: std::iter::once(0)
+                .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+                .collect(),
+            current_source: None,
             current_task_checked: None,
             current_task_bracket_pos: None,
             in_table: false,
             table_alignments: Vec::new(),
             table_head: Vec::new(),
             table_rows: Vec::new(),
+            table_sources: Vec::new(),
             table_cell_spans: Vec::new(),
             in_table_head: false,
             table_current_row: Vec::new(),
@@ -186,6 +200,42 @@ impl<'a> Renderer<'a> {
             code_blocks: Vec::new(),
             syntax_set,
             theme_set,
+        }
+    }
+
+    /// The source lines that the bytes in `range` are on, leaving out line
+    /// breaks at the end. Taking out escape sequences keeps every line break,
+    /// so these are also the lines of the file.
+    fn source_lines(&self, range: &Range<usize>) -> Range<usize> {
+        let line_at = |offset| self.line_starts.partition_point(|&start| start <= offset) - 1;
+        let len = self.source[range.clone()].trim_end().len();
+        let first = line_at(range.start);
+        first..line_at(range.start + len.saturating_sub(1)) + 1
+    }
+
+    /// Adds to the source lines of the current line.
+    fn extend_source(&mut self, range: &Range<usize>) {
+        let lines = self.source_lines(range);
+        self.current_source = Some(match self.current_source.take() {
+            Some(current) => current.start.min(lines.start)..current.end.max(lines.end),
+            None => lines,
+        });
+    }
+
+    /// Sets the source lines of the frame and rows of the code block that was
+    /// rendered to the lines from `first` on.
+    fn set_code_source(&mut self, first: usize, range: &Range<usize>, fenced: bool) {
+        let block = self.source_lines(range);
+        for (row, line) in self.lines[first..].iter_mut().enumerate() {
+            line.source = if line.is_grid() {
+                Some(block.clone())
+            } else {
+                // The borders stand for the fences, if there are any
+                (block.start + row)
+                    .checked_sub(usize::from(!fenced))
+                    .filter(|at| block.contains(at))
+                    .map(|at| at..at + 1)
+            };
         }
     }
 
@@ -258,7 +308,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// Adds the text of a code block, noting where escape sequences style it.
-    fn push_code_text(&mut self, text: &str, source_range: std::ops::Range<usize>) {
+    fn push_code_text(&mut self, text: &str, source_range: Range<usize>) {
         let base = self.code_block_content.len();
         fn note(at: usize, sgr: Sgr, noted: &mut Vec<(usize, Sgr)>) {
             if noted.last().map_or(Sgr::default(), |&(_, last)| last) != sgr {
@@ -289,7 +339,7 @@ impl<'a> Renderer<'a> {
     /// This only styles: apart from the `-` of a YAML list element becoming a
     /// bullet, every emitted line reads exactly like its source, so a
     /// misjudged key costs a color and never corrupts a value.
-    fn render_metadata(&mut self, kind: MetadataBlockKind) {
+    fn render_metadata(&mut self, kind: MetadataBlockKind, source_range: &Range<usize>) {
         let content = std::mem::take(&mut self.metadata_content);
         // Frontmatter is key/value data like JSON, so it shares those colors
         let key_style = Style {
@@ -310,7 +360,10 @@ impl<'a> Renderer<'a> {
             ..Default::default()
         };
 
-        for raw in content.lines() {
+        // The content starts after the opening delimiter
+        let first = self.source_lines(source_range).start + 1;
+        for (at, raw) in (first..).zip(content.lines()) {
+            self.current_source = Some(at..at + 1);
             let body = raw.trim_start();
             if body.is_empty() {
                 // Not push_empty_line(), which would collapse runs of them
@@ -371,6 +424,7 @@ impl<'a> Renderer<'a> {
     }
 
     fn flush_line_with_meta(&mut self, meta: LineMeta) {
+        let source = self.current_source.take();
         if !self.current_spans.is_empty() {
             let mut spans = Vec::new();
             if self.in_blockquote {
@@ -401,6 +455,7 @@ impl<'a> Renderer<'a> {
                 spans,
                 meta,
                 hang,
+                source,
                 ..Default::default()
             });
         }
@@ -996,6 +1051,7 @@ impl<'a> Renderer<'a> {
                 self.lines.push(Line {
                     spans,
                     meta: LineMeta::Table,
+                    source: self.table_sources.get(row_idx).cloned(),
                     ..Default::default()
                 });
             }
@@ -1010,7 +1066,7 @@ impl<'a> Renderer<'a> {
 
     /// Renders a text event, turning the highlight delimiters and labels in it
     /// into style.
-    fn process_text(&mut self, text: &str, source_range: std::ops::Range<usize>) {
+    fn process_text(&mut self, text: &str, source_range: Range<usize>) {
         if self.in_code_block {
             self.push_code_text(text, source_range);
             return;
@@ -1162,7 +1218,7 @@ impl<'a> Renderer<'a> {
         style
     }
 
-    fn process(&mut self, event: Event, source_range: std::ops::Range<usize>) {
+    fn process(&mut self, event: Event, source_range: Range<usize>) {
         self.advance_ansi(source_range.start);
 
         // A label's text ends with the block it is in, or where another starts
@@ -1187,6 +1243,21 @@ impl<'a> Renderer<'a> {
         );
         if is_block && (!self.definitions.is_empty() || self.has_item_text()) {
             self.flush_line();
+        }
+
+        match &event {
+            // The line with the marker, in case the item has no text
+            Event::Start(Tag::Item | Tag::DefinitionListDefinition) => {
+                self.extend_source(&(source_range.start..source_range.start));
+            }
+            // All of it, as the underline of a heading sets its level
+            Event::Start(Tag::Heading { .. }) => self.extend_source(&source_range),
+            Event::Text(_) | Event::Code(_) | Event::InlineMath(_)
+                if !self.in_table && !self.in_image && !self.in_code_block =>
+            {
+                self.extend_source(&source_range);
+            }
+            _ => {}
         }
 
         match event {
@@ -1339,6 +1410,7 @@ impl<'a> Renderer<'a> {
 
             Event::Start(Tag::CodeBlock(kind)) => {
                 self.in_code_block = true;
+                self.code_block_fenced = matches!(kind, CodeBlockKind::Fenced(_));
                 self.code_block_lang = match kind {
                     CodeBlockKind::Fenced(lang) => lang.to_string(),
                     CodeBlockKind::Indented => String::new(),
@@ -1347,7 +1419,9 @@ impl<'a> Renderer<'a> {
                 self.code_block_ansi.clear();
             }
             Event::End(TagEnd::CodeBlock) => {
+                let first = self.lines.len();
                 self.emit_code_block();
+                self.set_code_source(first, &source_range, self.code_block_fenced);
                 self.in_code_block = false;
                 self.push_empty_line();
             }
@@ -1466,7 +1540,7 @@ impl<'a> Renderer<'a> {
             }
             Event::End(TagEnd::MetadataBlock(kind)) => {
                 self.in_metadata = false;
-                self.render_metadata(kind);
+                self.render_metadata(kind, &source_range);
             }
 
             // Image handling
@@ -1490,6 +1564,7 @@ impl<'a> Renderer<'a> {
                 let total_rows = crate::image::IMAGE_ROWS;
 
                 // Push placeholder lines for the image
+                let source = Some(self.source_lines(&source_range));
                 for row in 0..total_rows {
                     self.lines.push(Line {
                         spans: vec![],
@@ -1499,11 +1574,13 @@ impl<'a> Renderer<'a> {
                             row,
                             total_rows,
                         },
+                        source: source.clone(),
                         ..Default::default()
                     });
                 }
 
                 // Caption line below the image
+                self.current_source = source;
                 self.push_span(
                     &format!("  {}", alt),
                     Style {
@@ -1528,6 +1605,7 @@ impl<'a> Renderer<'a> {
                 self.table_alignments = alignments;
                 self.table_head.clear();
                 self.table_rows.clear();
+                self.table_sources.clear();
             }
             Event::End(TagEnd::Table) => {
                 self.emit_table();
@@ -1535,6 +1613,7 @@ impl<'a> Renderer<'a> {
                 self.table_alignments.clear();
                 self.table_head.clear();
                 self.table_rows.clear();
+                self.table_sources.clear();
                 self.push_empty_line();
             }
             Event::Start(Tag::TableHead) => {
@@ -1543,12 +1622,16 @@ impl<'a> Renderer<'a> {
             }
             Event::End(TagEnd::TableHead) => {
                 self.in_table_head = false;
+                // With the delimiter row below, which has the alignments
+                let lines = self.source_lines(&source_range);
+                self.table_sources.push(lines.start..lines.end + 1);
                 self.table_head = std::mem::take(&mut self.table_current_row);
             }
             Event::Start(Tag::TableRow) => {
                 self.table_current_row.clear();
             }
             Event::End(TagEnd::TableRow) => {
+                self.table_sources.push(self.source_lines(&source_range));
                 self.table_rows
                     .push(std::mem::take(&mut self.table_current_row));
             }
@@ -1639,6 +1722,7 @@ impl<'a> Renderer<'a> {
                         },
                     }],
                     meta: LineMeta::SlideBreak,
+                    source: Some(self.source_lines(&source_range)),
                     ..Default::default()
                 });
                 self.push_empty_line();
@@ -1701,7 +1785,9 @@ impl<'a> Renderer<'a> {
                 self.flush_line();
                 let rendered = render_math(&math);
                 self.push_reminder_text(&format!(" {rendered} "));
+                let source = self.source_lines(&source_range);
                 for math_line in rendered.lines() {
+                    self.current_source = Some(source.clone());
                     self.push_span(
                         &format!("    {}", math_line),
                         Style {
@@ -2405,6 +2491,110 @@ mod tests {
 
     fn line_text(line: &Line) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    // ── Source lines ────────────────────────────────────────────────────────
+
+    /// The rendered lines that have a source, as `first-end text`.
+    fn sources(input: &str) -> Vec<String> {
+        let (lines, _) = render_test(input);
+        lines
+            .iter()
+            .filter_map(|line| {
+                let source = line.source.as_ref()?;
+                let text: String = line
+                    .spans
+                    .iter()
+                    .filter(|s| !s.style.decoration)
+                    .map(|s| s.text.as_str())
+                    .collect();
+                Some(format!("{}-{} {}", source.start, source.end, text.trim()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn source_of_text_blocks() {
+        assert_eq!(
+            sources("# One\n\ntwo\nthree `x`  \nfour\n\nFive\n====\n\n---\n\n> six\n> seven\n"),
+            [
+                "0-1 One",
+                "2-4 two three `x`",
+                "4-5 four",
+                "6-8 Five",
+                &format!("9-10 {}", "─".repeat(40)),
+                "11-13 six seven",
+            ]
+        );
+    }
+
+    #[test]
+    fn source_of_lists() {
+        assert_eq!(
+            sources("- a\n  b\n  - [x] c\n-\n\n  d\n1. e\n\n   f\n"),
+            [
+                "0-2 • a b",
+                "2-3 ✓ c",
+                "3-4 •",
+                "5-6 d",
+                "6-7 1. e",
+                "8-9 f"
+            ]
+        );
+        assert_eq!(
+            sources("term\n: one\n: two\n"),
+            ["0-1 term", "1-2 : one", "2-3 : two"]
+        );
+    }
+
+    #[test]
+    fn source_of_code_blocks() {
+        // The borders are the fences
+        assert_eq!(
+            sources("```rust\nlet a;\n\nlet b;\n```\n"),
+            ["0-1 ", "1-2 let a;", "2-3 ", "3-4 let b;", "4-5 "]
+        );
+        assert_eq!(
+            sources("> ```\n> a\n> b\n> ```\n"),
+            ["0-1 ", "1-2 a", "2-3 b", "3-4 "]
+        );
+        assert_eq!(sources("```\na\n"), ["0-1 ", "1-2 a"]);
+        assert_eq!(sources("x\n\n    a\n    b\n"), ["0-1 x", "2-3 a", "3-4 b"]);
+        assert!(
+            sources("```mermaid\ngraph TD\nA-->B\n```\n")
+                .iter()
+                .all(|s| s.starts_with("0-4 "))
+        );
+    }
+
+    #[test]
+    fn source_of_tables() {
+        let rows = sources("a\n\n| h |\n|---|\n| **x** |\n| `y` |\n\nb\n");
+        let lines: Vec<_> = rows.iter().map(|r| r.split(' ').next().unwrap()).collect();
+        assert_eq!(lines, ["0-1", "2-4", "4-5", "5-6", "7-8"]);
+    }
+
+    #[test]
+    fn source_of_images_and_math() {
+        let rows = sources("text\n![alt](a.png)\nmore\n\n$$\nx\n$$\n");
+        assert_eq!(rows[0], "0-1 text");
+        assert_eq!(rows[1], "1-2 ");
+        let rest = &rows[rows.iter().position(|r| r == "1-2 alt").unwrap() + 1..];
+        assert_eq!(rest[0], "2-3 more");
+        assert!(rest[1..].iter().all(|r| r.starts_with("4-7 ")));
+        assert!(rest.contains(&"4-7 x".to_string()));
+    }
+
+    #[test]
+    fn source_counts_frontmatter_and_ignores_escape_sequences() {
+        assert_eq!(
+            sources("---\na: 1\n\nb: 2\n---\n\ntext\n"),
+            ["1-2 a: 1", "3-4 b: 2", "6-7 text"]
+        );
+        assert_eq!(
+            sources("\x1b[31mred\x1b[0m\n\n\x1b]0;open\nnext\r\n\r\nlast"),
+            ["0-1 red", "3-4 next", "5-6 last"]
+        );
     }
 
     // ── ANSI escape sequences ───────────────────────────────────────────────
