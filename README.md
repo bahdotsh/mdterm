@@ -149,7 +149,7 @@ When a file changes on disk, for example because an editor or an AI agent writes
 - `┃` is next to lines that were added or modified. A paragraph is marked as a whole.
 - `╿` is next to the line below deleted text, or `╽` next to the last line if the text was at the end.
 
-Changes that can't be seen, such as those of comments, link definitions, blank lines or trailing spaces, are not marked.
+Changes that can't be seen, such as those of comments, link definitions, blank lines or trailing spaces, are not marked. A blank line that splits a paragraph in two isn't either.
 
 The marks add up over several reloads, as the file is compared with what it was when you opened it. `x` clears them, and later changes are compared with the file as it is then. Opening another file also clears them. Checkboxes you tick in mdterm are not marked, and neither are changes in JSON files. The color is `change_marker` in a theme.
 

@@ -1314,7 +1314,12 @@ impl ViewerState {
         }
 
         self.reminder_entries = collect_reminders(&self.wrapped, &self.doc_info.reminders);
-        self.change_marks = diff::mark(&self.wrapped, &self.changes);
+        self.change_marks = diff::mark(
+            &self.wrapped,
+            &self.changes,
+            &self.content,
+            &self.baseline_shown,
+        );
         self.clamp_reminders();
         if self.reminder_entries.is_empty() && self.mode == ViewMode::Reminders {
             self.set_mode(ViewMode::Normal);
@@ -1399,8 +1404,11 @@ impl ViewerState {
         self.rebuild();
         self.set_toast(match self.change_marks.starts.len() {
             // There is no line left to put a mark on
-            0 if self.changes.iter().any(Change::had_text) => {
-                "File reloaded · all text was deleted".to_string()
+            0 if !self.changes.is_empty()
+                && self.baseline_shown.contains(&true)
+                && diff::shown_lines(&self.wrapped).is_empty() =>
+            {
+                "File reloaded · no text is left".to_string()
             }
             0 => "File reloaded".to_string(),
             1 => "File reloaded · 1 change".to_string(),
@@ -8356,10 +8364,51 @@ mod tests {
     }
 
     #[test]
+    fn text_that_is_commented_out_or_in_is_marked() {
+        let shown = "one\n\na\n\nb\n\ntwo\n\nthree\n";
+        let hidden = "one\n\n<!--\na\n\nb\n-->\n\ntwo\n\nthree\n";
+        for (old, new, marks) in [
+            (shown, hidden, vec!["╿ two"]),
+            (hidden, shown, vec!["┃ a", "", "┃ b"]),
+        ] {
+            let mut state = make_state(&[], old, None);
+            state.reload(new.to_string());
+            assert_eq!(toast(&state), "File reloaded · 1 change", "{new:?}");
+            state.toast = None;
+            assert_eq!(marked_rows(&mut state), marks, "{new:?}");
+
+            // Changes with only a blank line in between stay apart
+            state.reload(new.replace("one", "ONE").replace("three", "THREE"));
+            assert_eq!(toast(&state), "File reloaded · 3 changes", "{new:?}");
+
+            state.reload(old.to_string());
+            assert_eq!(toast(&state), "File reloaded");
+        }
+    }
+
+    #[test]
+    fn only_the_changed_row_of_a_table_is_marked() {
+        for table in [
+            "| a |\n|---|\n| b |\n| c |\n| ![i](x.png) |\n",
+            "- | a |\n  |---|\n  | b |\n  | c |\n",
+        ] {
+            let mut state = make_state(&[], table, None);
+            state.reload(table.replace("| b |", "| B |"));
+            assert_eq!(toast(&state), "File reloaded · 1 change", "{table:?}");
+            state.toast = None;
+            let rows = marked_rows(&mut state);
+            assert_eq!(rows.len(), 1, "{table:?}: {rows:?}");
+            assert!(rows[0].contains('B'), "{table:?}: {rows:?}");
+        }
+    }
+
+    #[test]
     fn deleting_everything_is_told() {
         let mut state = make_state(&[], "one\n\ntwo\n", None);
+        state.reload("<!--\none\n\ntwo\n-->\n".to_string());
+        assert_eq!(toast(&state), "File reloaded · no text is left");
         state.reload(String::new());
-        assert_eq!(toast(&state), "File reloaded · all text was deleted");
+        assert_eq!(toast(&state), "File reloaded · no text is left");
         // An editor may empty the file before it writes the new content
         state.reload("one\n\nTWO\n".to_string());
         assert_eq!(toast(&state), "File reloaded · 1 change");

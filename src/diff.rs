@@ -22,12 +22,6 @@ pub struct Change {
     had_text: bool,
 }
 
-impl Change {
-    pub fn had_text(&self) -> bool {
-        self.had_text
-    }
-}
-
 /// How a rendered line is marked.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mark {
@@ -130,50 +124,128 @@ pub fn old_line(changes: &[Change], new_line: usize) -> Option<usize> {
     Some(last.old.end + new_line.checked_sub(last.new.end)?)
 }
 
-/// Finds the rendered lines that show `changes`.
+/// Adds the lines of `text` that are the same as before, but were only shown
+/// before or are only shown now, to `changes`. Commenting text out does this, for
+/// example. A run of them is one change, together with the changes around it.
+fn with_shown_or_hidden(
+    changes: &[Change],
+    text: &str,
+    old_shown: &[bool],
+    new_shown: &[bool],
+) -> Vec<Change> {
+    let is_shown = |shown: &[bool], line: usize| shown.get(line) == Some(&true);
+    let text: Vec<&str> = text.lines().collect();
+    let mut result: Vec<Change> = Vec::new();
+    // Whether the last change goes on, as only blank lines followed it, and
+    // whether it ends with a line that is the same as before
+    let (mut open, mut same) = (false, false);
+    let mut add = |change: Change, is_same: bool, open: bool| {
+        match result.last_mut() {
+            Some(last) if open && (is_same || same) => {
+                last.old.end = change.old.end;
+                last.new.end = change.new.end;
+                last.had_text |= change.had_text;
+            }
+            _ => result.push(change),
+        }
+        same = is_same;
+    };
+
+    let (mut old_at, mut new_at) = (0, 0);
+    for change in changes.iter().map(Some).chain([None]) {
+        let end = change.map_or(text.len(), |c| c.new.start);
+        for (i, line) in text[new_at..end].iter().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let (old, new) = (old_at + i, new_at + i);
+            let had_text = is_shown(old_shown, old);
+            let differs = had_text != is_shown(new_shown, new);
+            if differs {
+                let change = Change {
+                    old: old..old + 1,
+                    new: new..new + 1,
+                    had_text,
+                };
+                add(change, true, open);
+            }
+            open = differs;
+        }
+        if let Some(change) = change {
+            add(change.clone(), false, open);
+            open = true;
+            (old_at, new_at) = (change.old.end, change.new.end);
+        }
+    }
+    result
+}
+
+/// Finds the rendered lines that show `changes`, which led to `text`.
+/// `old_shown` are the `shown_lines()` from before them.
 ///
 /// Some changes can't be seen, such as those of blank lines or comments. They
 /// are left out, unless they replaced text that could be seen, which then counts
 /// as deleted.
-pub fn mark(lines: &[Line], changes: &[Change]) -> Marks {
+pub fn mark(lines: &[Line], changes: &[Change], text: &str, old_shown: &[bool]) -> Marks {
     if changes.is_empty() {
         return Marks::default();
     }
-    // Lines with a source, which are in the order of the source
-    let shown: Vec<(usize, &Range<usize>)> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, line)| Some((i, line.source.as_ref()?)))
-        .collect();
+    let changes = with_shown_or_hidden(changes, text, old_shown, &shown_lines(lines));
     let mut marks = Marks {
         lines: vec![None; lines.len()],
         starts: Vec::new(),
     };
-    for change in changes {
-        let first = shown.partition_point(|(_, source)| source.end <= change.new.start);
+    // The first line of each change
+    let mut firsts: Vec<Option<usize>> = vec![None; changes.len()];
+    // The start of the source of each line. Not always in order, as an image in a
+    // table is above the table, for example.
+    let mut sources: Vec<(usize, usize)> = Vec::new();
+    // The last line with a source, and which changes it shows
+    let mut previous: Option<(usize, Range<usize>)> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let Some(source) = &line.source else {
+            continue;
+        };
+        sources.push((source.start, i));
         // Also right for a deletion, where only a line that spans it is left,
         // such as a paragraph that lost its second line
-        let count = shown[first..].partition_point(|(_, source)| source.start < change.new.end);
-        let start = if count > 0 {
-            let start = shown[first].0;
+        let shows = changes.partition_point(|c| c.new.end <= source.start)
+            ..changes.partition_point(|c| c.new.start < source.end);
+        if !shows.is_empty() {
             // With the lines in between, such as the space between paragraphs
-            marks.lines[start..=shown[first + count - 1].0].fill(Some(Mark::Changed));
-            start
+            let from = match &previous {
+                Some((at, other)) if other.start < shows.end && shows.start < other.end => *at,
+                _ => i,
+            };
+            marks.lines[from..=i].fill(Some(Mark::Changed));
+            for first in &mut firsts[shows.clone()] {
+                first.get_or_insert(i);
+            }
+        }
+        previous = Some((i, shows));
+    }
+    let last = sources.last().map(|&(_, i)| i);
+    sources.sort_unstable();
+
+    for (change, first) in changes.iter().zip(firsts) {
+        let start = if let Some(first) = first {
+            first
         } else if !change.had_text {
             continue;
         } else {
-            let (at, mark) = match (shown.get(first), shown.last()) {
-                (Some(&(below, _)), _) => (below, Mark::DeletedAbove),
-                (None, Some(&(last, _))) => (last, Mark::DeletedBelow),
+            let below = sources.partition_point(|&(start, _)| start < change.new.end);
+            let (at, mark) = match (sources.get(below), last) {
+                (Some(&(_, below)), _) => (below, Mark::DeletedAbove),
+                (None, Some(last)) => (last, Mark::DeletedBelow),
                 (None, None) => continue,
             };
             marks.lines[at].get_or_insert(mark);
             at
         };
-        if marks.starts.last() != Some(&start) {
-            marks.starts.push(start);
-        }
+        marks.starts.push(start);
     }
+    marks.starts.sort_unstable();
+    marks.starts.dedup();
     marks
 }
 
@@ -270,7 +342,7 @@ mod tests {
     fn marked(old: &str, new: &str, sources: &[Option<Range<usize>>]) -> (String, Vec<usize>) {
         let lines = lines(sources);
         let old_shown = vec![true; old.lines().count()];
-        let marks = mark(&lines, &changes(old, new, &old_shown));
+        let marks = mark(&lines, &changes(old, new, &old_shown), new, &old_shown);
         let text = (0..lines.len())
             .map(|i| match marks.get(i) {
                 None => '.',
@@ -330,5 +402,20 @@ mod tests {
         );
         // Nothing is left to mark
         assert_eq!(marked("a", "", &[None]), (".".to_string(), vec![]));
+    }
+
+    #[test]
+    fn lines_do_not_have_to_be_in_the_order_of_the_source() {
+        // An image of the last row is above the table
+        let sources = [Some(3..4), None, Some(0..2), None, Some(2..3), Some(3..4)];
+        let new = "h\n-\na\nb";
+        for (old, expected, starts) in [
+            ("h\n-\nx\nb", "....#.", vec![4]),
+            ("h\n-\na\nx", "#....#", vec![0]),
+            ("x\n-\na\nb", "..#...", vec![2]),
+            ("h\n-\nold\na\nb", "....^.", vec![4]),
+        ] {
+            assert_eq!(marked(old, new, &sources), (expected.to_string(), starts));
+        }
     }
 }
