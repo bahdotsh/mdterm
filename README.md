@@ -32,6 +32,7 @@ A terminal-based Markdown viewer written in Rust. Renders Markdown files with sy
 - **Frontmatter** — YAML (`---`) and TOML (`+++`) blocks at the top of a file render as colored keys and values. A file whose first line is a `---` rule or slide separator needs a blank line after it, or the text up to the next `---` is read as frontmatter
 - **Slide mode** — `--slides` treats `---` as slide separators for terminal presentations
 - **Auto-reload** — Automatically detects file changes and reloads (via inotify/FSEvents/kqueue)
+- **Change marks** — After a reload, the left border shows what changed since you opened the file; `{` / `}` jump between the changes. See [Changes](#changes)
 - **Stdin support** — Pipe markdown from any command: `curl ... | mdterm`
 - **ANSI colors** — Colors and text attributes from escape sequences in the input are kept, so colored command output stays colored: `git log --color | mdterm`. Other escape sequences are dropped
 - **Multiple files** — `mdterm a.md b.md`, switch with `Tab` / `Shift+Tab`
@@ -101,6 +102,7 @@ These are the default keys. Most can be changed in the [config file](#key-bindin
 | `g` / `Home` | Jump to top |
 | `G` / `End` | Jump to bottom |
 | `[` / `]` | Previous / next heading |
+| `{` / `}` | Previous / next change since the file was opened |
 | `Backspace` | Go back (after following a local file link) |
 | Mouse scroll | Scroll up/down, or sideways with a horizontal wheel or trackpad |
 | Click / drag scrollbar | Jump to a position / scroll through the document |
@@ -123,6 +125,7 @@ These are the default keys. Most can be changed in the [config file](#key-bindin
 | `:` | Fuzzy heading search |
 | `f` | Link picker (open URLs / follow local links) |
 | `r` | Reminders (list labels such as `TODO:` and jump to one) |
+| `x` | Clear the marks of changes |
 | `t` | Toggle dark/light theme |
 | `l` | Toggle line numbers in code blocks |
 | Drag | Select text; copies to clipboard on release (`Esc` clears the highlight) |
@@ -138,6 +141,15 @@ These are the default keys. Most can be changed in the [config file](#key-bindin
 | `Ctrl+L` | Redraw the screen |
 | `h` / `?` / `F1` | Help screen, with version and project links |
 | `q` / `Ctrl+C` | Quit |
+
+### Changes
+
+When a file changes on disk, for example because an editor or an AI agent writes to it, mdterm reloads it and marks what changed in the left border:
+
+- `┃` is next to lines that were added or modified. A paragraph is marked as a whole.
+- `╿` is next to the line below deleted text, or `╽` next to the last line if the text was at the end.
+
+The marks add up over several reloads, as the file is compared with what it was when you opened it. `x` clears them, and later changes are compared with the file as it is then. Opening another file also clears them. Checkboxes you tick in mdterm are not marked, and neither are changes in JSON files. The color is `change_marker` in a theme.
 
 ### File Picker
 
@@ -223,10 +235,10 @@ prev_match = "K"
 
 | Where | Actions |
 |-------|---------|
-| Movement | `scroll_down`, `scroll_up`, `scroll_left`, `scroll_right`, `half_page_down`, `half_page_up`, `page_down`, `page_up`, `top`, `bottom`, `prev_heading`, `next_heading` |
+| Movement | `scroll_down`, `scroll_up`, `scroll_left`, `scroll_right`, `half_page_down`, `half_page_up`, `page_down`, `page_up`, `top`, `bottom`, `prev_heading`, `next_heading`, `prev_change`, `next_change` |
 | Files | `next_file`, `prev_file`, `back`, `file_picker` |
 | Search and lists | `search`, `next_match`, `prev_match`, `toc`, `links`, `reminders`, `fuzzy_heading` |
-| Other | `help`, `copy_document`, `copy_code`, `toggle_theme`, `toggle_line_numbers`, `toggle_mouse`, `redraw`, `quit` |
+| Other | `help`, `clear_changes`, `copy_document`, `copy_code`, `toggle_theme`, `toggle_line_numbers`, `toggle_mouse`, `redraw`, `quit` |
 | Slide mode | `next_slide`, `prev_slide`; `scroll_down`, `scroll_up` and the page actions also change slides |
 | JSON | `json_toggle`, `json_expand`, `json_collapse`, `json_expand_all`, `json_collapse_all`, `json_graph` |
 
