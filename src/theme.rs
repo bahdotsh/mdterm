@@ -44,6 +44,9 @@ pub struct Theme {
     pub label_note_bg: Color,
     pub label_muted_bg: Color,
 
+    // Marks what changed when a file is reloaded
+    pub change_marker: Color,
+
     // Blockquote
     pub blockquote_bar: Color,
 
@@ -162,6 +165,7 @@ color_fields!(
     label_fixme_bg,
     label_note_bg,
     label_muted_bg,
+    change_marker,
     blockquote_bar,
     link,
     link_url,
@@ -376,6 +380,11 @@ impl Theme {
                 r: 147,
                 g: 153,
                 b: 178,
+            },
+            change_marker: Color::Rgb {
+                r: 249,
+                g: 226,
+                b: 175,
             },
 
             blockquote_bar: Color::Rgb {
@@ -703,6 +712,11 @@ impl Theme {
                 r: 104,
                 g: 107,
                 b: 123,
+            },
+            change_marker: Color::Rgb {
+                r: 149,
+                g: 95,
+                b: 19,
             },
 
             blockquote_bar: Color::Rgb {

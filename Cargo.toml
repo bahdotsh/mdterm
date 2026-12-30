@@ -26,3 +26,4 @@ ureq = "3"
 unicode-width = "0.2"
 notify = "7"
 serde_json = "1"
+similar = { version = "3.3.0", default-features = false, features = ["std"] }
